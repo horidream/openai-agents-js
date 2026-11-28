@@ -1257,7 +1257,11 @@ export class ModalSandboxSession implements SandboxSession<ModalSandboxSessionSt
     options: { runAs?: string } = {},
   ) {
     const process = await this.sandbox.exec(
-      ['/bin/sh', '-lc', sandboxUserShellCommand(command, options.runAs)],
+      [
+        '/bin/sh',
+        '-c',
+        sandboxUserShellCommand(command, options.runAs, { login: false }),
+      ],
       {
         mode: 'text',
         workdir: this.state.manifest.root,
@@ -1348,6 +1352,14 @@ export class ModalSandboxClient implements SandboxClient<
 
   constructor(options: Partial<ModalSandboxClientOptions> = {}) {
     this.options = options;
+  }
+
+  resolveTrustedEnvironmentForResume(
+    environment: Readonly<Record<string, string>>,
+    options?: ModalSandboxClientOptions,
+  ): Record<string, string> {
+    const resolvedOptions = resolveOptions(this.options, options);
+    return { ...resolvedOptions.env, ...environment };
   }
 
   async create(

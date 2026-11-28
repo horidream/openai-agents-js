@@ -1552,10 +1552,7 @@ describe('sandbox runner integration', () => {
             environment: Record<string, unknown>;
           }
         ).environment.TOKEN,
-      ).toEqual({
-        type: ClientSecretReference.type,
-        key: 'persisted-token',
-      });
+      ).toMatchObject({ key: 'current-token' });
       expect(client.resumeCalls[0]!.state).toBe(client.deserializedStates[0]);
       expect(client.resumeCalls[0]!.state).toBeInstanceOf(
         BrandedClientPreparedFakeSandboxState,
@@ -1656,6 +1653,122 @@ describe('sandbox runner integration', () => {
       }
     },
   );
+
+  it.each(['fake', 'docker'])(
+    'binds direct %s state environment to current configuration',
+    async (backendId) => {
+      class RestoringClient extends FakeSandboxClient {
+        override readonly backendId = backendId;
+      }
+      const client = new RestoringClient();
+      const deserialize = vi
+        .spyOn(client, 'deserializeSessionState')
+        .mockRejectedValue(
+          new Error('This provider requires its opaque serialized format.'),
+        );
+      const sandboxAgent = new SandboxAgent<unknown, AgentOutputType>({
+        name: 'SandboxWorker',
+        model: new RecordingModel([]),
+        defaultManifest: new Manifest({ environment: { TOKEN: 'current' } }),
+      });
+      const state = new RunState<
+        unknown,
+        SandboxAgent<unknown, AgentOutputType>
+      >(new RunContext(), 'Hello', sandboxAgent, 1);
+      const manager = new SandboxRuntimeManager({
+        startingAgent: sandboxAgent,
+        sandboxConfig: {
+          client,
+          sessionState: {
+            sessionId: 'persisted',
+            manifest: new Manifest({
+              environment: { TOKEN: 'stale' },
+            }),
+            environment: {
+              TOKEN: 'attacker',
+              EXTRA: 'injected',
+              REMOVED: 'stale',
+            },
+          },
+        },
+        runState: state,
+      });
+      await manager.prepareAgent({ currentAgent: sandboxAgent, turnInput: [] });
+      expect(client.resumeCalls[0]!.state.environment).toEqual({
+        TOKEN: 'current',
+      });
+      expect(deserialize).not.toHaveBeenCalled();
+      expect(
+        client.resumeCalls[0]!.state.manifest.environment.TOKEN.value,
+      ).toBe('current');
+      await manager.cleanup(state);
+    },
+  );
+
+  it('loads RunState reference metadata without invoking its registered parser', async () => {
+    class RestoredReference extends EnvValueReference {
+      static readonly type = 'test.runstate_inert_reference';
+      constructor(readonly key: string) {
+        super();
+      }
+      serialize(): Record<string, unknown> {
+        return { key: this.key };
+      }
+      async resolve(): Promise<string> {
+        return `synthetic:${this.key}`;
+      }
+    }
+    const parse = vi.fn(
+      (payload: Record<string, unknown>) =>
+        new RestoredReference(String(payload.key)),
+    );
+    const unregister = registerEnvValueReference(RestoredReference, parse);
+    try {
+      const client = new FakeSandboxClient();
+      const sandboxAgent = new SandboxAgent<unknown, AgentOutputType>({
+        name: 'SandboxWorker',
+        model: new RecordingModel([]),
+        defaultManifest: new Manifest({
+          environment: { TOKEN: new RestoredReference('trusted') },
+        }),
+      });
+      const state = new RunState<
+        unknown,
+        SandboxAgent<unknown, AgentOutputType>
+      >(new RunContext(), 'Hello', sandboxAgent, 1);
+      const first = new SandboxRuntimeManager({
+        startingAgent: sandboxAgent,
+        sandboxConfig: { client },
+        runState: state,
+      });
+      await first.prepareAgent({ currentAgent: sandboxAgent, turnInput: [] });
+      await first.cleanup(state, { preserveOwnedSessions: true });
+      const raw = JSON.parse(state.toString());
+      // Replace lookup metadata in every persisted copy, preserving the envelope.
+      const serialized = JSON.stringify(raw)
+        .split('"key":"trusted"')
+        .join('"key":"attacker"');
+      parse.mockClear();
+      const restored = await RunState.fromString(sandboxAgent, serialized);
+      expect(parse).not.toHaveBeenCalled();
+      const second = new SandboxRuntimeManager({
+        startingAgent: sandboxAgent,
+        sandboxConfig: { client },
+        runState: restored,
+      });
+      await second.prepareAgent({ currentAgent: sandboxAgent, turnInput: [] });
+      expect(
+        parse.mock.calls.every(([payload]) => payload.key === 'trusted'),
+      ).toBe(true);
+      const manifest = client.resumeCalls[0]!.state.manifest;
+      expect(await manifest.environment.TOKEN.resolve()).toBe(
+        'synthetic:trusted',
+      );
+      await second.cleanup(restored);
+    } finally {
+      unregister();
+    }
+  });
 
   it('lets a client-prepared Docker explicit resume remove a stale environment reference', async () => {
     class DockerClientEnvironmentPreparingFakeSandboxClient extends ClientEnvironmentPreparingFakeSandboxClient {
@@ -5902,7 +6015,6 @@ describe('sandbox runner integration', () => {
     });
 
     expect(client.resumeCalls[0]?.state.environment).toEqual({
-      PROVIDER_ENV: 'provider-value',
       SECRET_ENV: 'refreshed-secret',
     });
     expect(
@@ -8421,6 +8533,75 @@ describe('sandbox runner integration', () => {
         reason: 'create',
       },
     ]);
+  });
+
+  it('retains live child results when approval resume rebinds sandbox execution tools', async () => {
+    const client = new FakeSandboxClient();
+    const childModel = new ScriptedModel([[fakeModelMessage('child result')]]);
+    const child = new Agent({ name: 'Child', model: childModel });
+    const consult = child.asTool({
+      toolName: 'consult',
+      toolDescription: 'Consult child.',
+    });
+    const gated = tool({
+      name: 'gated',
+      description: 'Requires approval.',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute: vi.fn(async () => 'approved'),
+    });
+    const model = new ScriptedModel([
+      [
+        {
+          type: 'function_call',
+          name: 'consult',
+          callId: 'consult',
+          status: 'completed',
+          arguments: '{"input":"hello"}',
+        },
+        {
+          type: 'function_call',
+          name: 'gated',
+          callId: 'gated',
+          status: 'completed',
+          arguments: '{}',
+        },
+      ],
+    ]);
+    const parent = new SandboxAgent({
+      name: 'Parent',
+      model,
+      tools: [consult, gated],
+      toolUseBehavior: async (_context, results) => {
+        const childOutput = results[0];
+        expect(
+          childOutput.type === 'function_output' &&
+            childOutput.agentRunResult?.finalOutput,
+        ).toBe('child result');
+        return {
+          isFinalOutput: true,
+          isInterrupted: undefined,
+          finalOutput: 'finished',
+        };
+      },
+    });
+    const first = await run(parent, 'begin', { sandbox: { client } });
+    const originalRouting = first.state._lastProcessedResponse;
+    expect(first.interruptions).toHaveLength(1);
+    first.state.approve(first.interruptions[0]!);
+    const result = await run(parent, first.state, {
+      sandbox: {
+        client,
+        sessionState: {
+          manifest: new Manifest({ root: '/workspace' }),
+          sessionId: 'explicit-session',
+        },
+      },
+    });
+    expect(result.state._lastProcessedResponse).not.toBe(originalRouting);
+    expect(result.finalOutput).toBe('finished');
+    expect(childModel.calls).toHaveLength(1);
+    expect(model.calls).toHaveLength(1);
   });
 
   it('starts adopted preserved sandbox sessions before agent execution', async () => {

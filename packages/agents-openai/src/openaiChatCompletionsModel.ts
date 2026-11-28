@@ -1,3 +1,4 @@
+import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
   NoopSpan,
@@ -51,9 +52,9 @@ import {
 } from '@openai/agents-core/utils/internal';
 import { FAKE_ID } from './openaiItemIds';
 import {
-  createTruncatedEmptyChatCompletionError,
+  createChatCompletionTruncationError,
   isTruncatedEmptyChatCompletion,
-  isTruncatedEmptyChatCompletionError,
+  isChatCompletionTruncationError,
 } from './openaiChatCompletionsTruncation';
 
 export { FAKE_ID };
@@ -252,7 +253,7 @@ export class OpenAIChatCompletionsModel implements Model {
               ),
             })
           ) {
-            const error = createTruncatedEmptyChatCompletionError();
+            const error = createChatCompletionTruncationError();
             const failureUsage = toResponseUsage(
               response.usage ?? {
                 prompt_tokens: 0,
@@ -440,6 +441,11 @@ export class OpenAIChatCompletionsModel implements Model {
         response,
         stream,
         {
+          requireFinishReason: isOfficialOpenAIEndpoint(
+            this.#client.baseURL,
+            'http',
+          ),
+          signal: request.signal,
           strictFeatureValidation: this.#strictFeatureValidation,
           ...(request.modelSettings.preserveRawUsage === true
             ? { preserveRawUsage: true }
@@ -477,7 +483,7 @@ export class OpenAIChatCompletionsModel implements Model {
       }
     } catch (error) {
       const truncatedResponse =
-        response !== undefined && isTruncatedEmptyChatCompletionError(error)
+        response !== undefined && isChatCompletionTruncationError(error)
           ? response
           : undefined;
       if (truncatedResponse) {
@@ -758,6 +764,19 @@ export class OpenAIChatCompletionsModel implements Model {
       prompt_cache_options: request.modelSettings.promptCacheOptions,
       ...providerData,
     };
+
+    // These Chat Completions models require non-reasoning mode for function tools.
+    if (
+      (requestData.model === 'gpt-6-sol' ||
+        requestData.model === 'gpt-6-luna') &&
+      requestData.tools === tools &&
+      (requestInternal?.reasoningEffortImplicit ??
+        request.modelSettings.reasoning?.effort === undefined) &&
+      request.modelSettings.providerData?.reasoning_effort === undefined &&
+      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')
+    ) {
+      requestData.reasoning_effort = 'none';
+    }
 
     if (!requestData.tools?.length) {
       delete requestData.parallel_tool_calls;

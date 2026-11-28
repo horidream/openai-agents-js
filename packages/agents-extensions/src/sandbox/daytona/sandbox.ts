@@ -1054,7 +1054,7 @@ export class DaytonaSandboxSession implements SandboxSession<DaytonaSandboxSessi
     options: { runAs?: string } = {},
   ) {
     const result = await this.sandbox.process.executeCommand(
-      commandForDaytonaUser(command, options.runAs),
+      sandboxUserShellCommand(command, options.runAs, { login: false }),
       this.state.manifest.root,
       this.state.environment,
       this.state.timeoutSec,
@@ -1304,6 +1304,14 @@ export class DaytonaSandboxClient implements SandboxClient<
 
   constructor(options: DaytonaSandboxClientOptions = {}) {
     this.options = options;
+  }
+
+  resolveTrustedEnvironmentForResume(
+    environment: Readonly<Record<string, string>>,
+    options?: DaytonaSandboxClientOptions,
+  ): Record<string, string> {
+    const resolvedOptions = { ...this.options, ...options };
+    return { ...resolvedOptions.env, ...environment };
   }
 
   resolveTrustedManifestForResume(manifest: Manifest): Manifest {

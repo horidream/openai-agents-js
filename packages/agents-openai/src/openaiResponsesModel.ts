@@ -1,3 +1,4 @@
+import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
   Usage,
@@ -63,7 +64,10 @@ import {
   toRequestUsageEntry,
 } from './responsesUtils';
 import { ProviderData } from '@openai/agents-core/types';
-import { normalizeHostedMcpRequireApproval } from '@openai/agents-core/utils';
+import {
+  getToolCallDisplayName,
+  normalizeHostedMcpRequireApproval,
+} from '@openai/agents-core/utils';
 import {
   reportModelFailureUsage,
   snapshotRawUsage,
@@ -77,32 +81,6 @@ import {
 import type { ResponseOutputItemWithFunctionResult } from './openaiResponsesConverter';
 
 type ModelTracingParent = Parameters<typeof createResponseSpan>[1];
-
-type ResponsesEndpointTransport = 'http' | 'websocket';
-
-function isOfficialOpenAIEndpoint(
-  baseURL: string | URL | undefined,
-  transport: ResponsesEndpointTransport,
-): boolean {
-  if (!baseURL) {
-    return false;
-  }
-
-  try {
-    const parsedURL = new URL(baseURL);
-    if (parsedURL.hostname !== 'api.openai.com' || parsedURL.port.length > 0) {
-      return false;
-    }
-
-    if (transport === 'http') {
-      return parsedURL.protocol === 'https:';
-    }
-
-    return parsedURL.protocol === 'https:' || parsedURL.protocol === 'wss:';
-  } catch {
-    return false;
-  }
-}
 
 function getModelTracingParent(request: ModelRequest): ModelTracingParent {
   return (
@@ -317,7 +295,7 @@ const BuiltinComputerToolChoice = z.enum([
 function getToolChoice(
   toolChoice?: ModelSettingsToolChoice,
   options?: {
-    tools?: Array<{ type?: unknown }>;
+    tools?: ResponsesTool[];
     model?: string;
     allowPromptSuppliedComputerTool?: boolean;
   },
@@ -352,7 +330,19 @@ function getToolChoice(
 
   const result = HostedToolChoice.safeParse(toolChoice);
   if (result.success) {
-    return { type: result.data as any };
+    const builtinChoice = { type: result.data } as ToolChoice;
+    const tools = options?.tools ?? [];
+    if (!isToolChoiceAvailable(builtinChoice, tools)) {
+      const fn = findFunctionToolChoice(result.data, tools);
+      if (
+        fn &&
+        !fn.defer_loading &&
+        (fn.allowed_callers ?? ['direct']).includes('direct')
+      ) {
+        return { type: 'function', name: result.data };
+      }
+    }
+    return builtinChoice;
   }
 
   return { type: 'function', name: toolChoice };
@@ -475,16 +465,19 @@ function findFunctionToolChoice(
   toolChoiceName: string,
   tools: ResponsesTool[],
   namespacePrefix?: string,
-):
-  | (Extract<ResponsesTool, { type: 'function' }> & { name: string })
-  | undefined {
+): OpenAI.Responses.FunctionTool | undefined {
+  let deferredMatch: OpenAI.Responses.FunctionTool | undefined;
   for (const tool of tools) {
     if (isNamedFunctionTool(tool)) {
       const qualifiedName = namespacePrefix
         ? `${namespacePrefix}.${tool.name}`
         : tool.name;
       if (toolChoiceName === qualifiedName) {
-        return tool;
+        // A deferred top-level tool can share a name with an immediate tool or handoff.
+        if (!tool.defer_loading) {
+          return tool;
+        }
+        deferredMatch = tool;
       }
       continue;
     }
@@ -504,7 +497,7 @@ function findFunctionToolChoice(
     }
   }
 
-  return undefined;
+  return deferredMatch;
 }
 
 function collectAvailableToolChoiceNames(
@@ -546,6 +539,32 @@ function isNamedFunctionTool(
   );
 }
 
+function getFunctionToolInputStart(
+  item: OpenAI.Responses.ResponseOutputItem,
+  request: ModelRequest,
+) {
+  if (
+    item.type === 'function_call' &&
+    !('agent' in item) &&
+    (!item.caller || item.caller.type === 'direct') &&
+    (item.namespace ||
+      !request.handoffs.some((handoff) => handoff.toolName === item.name)) &&
+    request.tools.some(
+      (tool) =>
+        tool.type === 'function' &&
+        tool.name === item.name &&
+        tool.namespace === (item.namespace ?? undefined) &&
+        !tool.deferLoading,
+    )
+  ) {
+    return {
+      type: 'start' as const,
+      callId: item.call_id,
+      name: getToolCallDisplayName(item) ?? item.name,
+    };
+  }
+}
+
 function isNamespaceTool(tool: ResponsesTool): tool is ResponsesTool & {
   type: 'namespace';
   name: string;
@@ -557,16 +576,6 @@ function isNamespaceTool(tool: ResponsesTool): tool is ResponsesTool & {
     typeof candidate.name === 'string' &&
     Array.isArray(candidate.tools)
   );
-}
-
-function getExtraBodyToolsForToolChoiceValidation(
-  extraBody: Record<string, unknown> | undefined,
-): ResponsesTool[] {
-  if (!extraBody || !Array.isArray(extraBody.tools)) {
-    return [];
-  }
-
-  return extraBody.tools as ResponsesTool[];
 }
 
 function assertSupportedToolChoice(
@@ -1582,7 +1591,9 @@ export class OpenAIResponsesModel implements Model {
       inputTokens: response.usage?.input_tokens ?? 0,
       outputTokens: response.usage?.output_tokens ?? 0,
       totalTokens: response.usage?.total_tokens ?? 0,
-      inputTokensDetails: { ...response.usage?.input_tokens_details },
+      inputTokensDetails: protocol.TokenDetails.parse(
+        response.usage?.input_tokens_details ?? {},
+      ),
       outputTokensDetails: { ...response.usage?.output_tokens_details },
       requestUsageEntries: [
         toRequestUsageEntry(response.usage, 'responses.create'),
@@ -1600,7 +1611,9 @@ export class OpenAIResponsesModel implements Model {
       inputTokens: response.usage?.input_tokens ?? 0,
       outputTokens: response.usage?.output_tokens ?? 0,
       totalTokens: response.usage?.total_tokens ?? 0,
-      inputTokensDetails: { ...response.usage?.input_tokens_details },
+      inputTokensDetails: protocol.TokenDetails.parse(
+        response.usage?.input_tokens_details ?? {},
+      ),
       outputTokensDetails: { ...response.usage?.output_tokens_details },
       requestUsageEntries: [
         toRequestUsageEntry(response.usage, 'responses.create'),
@@ -1716,26 +1729,6 @@ export class OpenAIResponsesModel implements Model {
       model: effectiveRequestModel,
       toolChoice: request.modelSettings.toolChoice,
     });
-    const toolChoiceValidationTools = [
-      ...tools,
-      ...getExtraBodyToolsForToolChoiceValidation(transportOverrides.extraBody),
-    ];
-    const allowPromptSuppliedTools =
-      Boolean(request.prompt) &&
-      !(request.toolsExplicitlyProvided === true && tools.length === 0);
-    const toolChoice = getToolChoice(request.modelSettings.toolChoice, {
-      tools: toolChoiceValidationTools,
-      model: effectiveRequestModel,
-      allowPromptSuppliedComputerTool: allowPromptSuppliedTools,
-    });
-    assertSupportedToolChoice(toolChoice, toolChoiceValidationTools, {
-      allowPromptSuppliedTools,
-    });
-    assertValidProgrammaticToolCallingConfiguration(
-      toolChoice,
-      toolChoiceValidationTools,
-      { allowPromptSuppliedTools },
-    );
     const { text, ...restOfProviderData } = providerDataWithoutTransport;
 
     if (request.modelSettings.reasoning) {
@@ -1757,16 +1750,7 @@ export class OpenAIResponsesModel implements Model {
       tools.length > 0 ||
       request.toolsExplicitlyProvided === true ||
       !request.prompt;
-    const compatibleToolChoice = getCompatibleToolChoice(
-      toolChoice,
-      toolChoiceValidationTools,
-      {
-        allowPromptSuppliedTools,
-      },
-    );
-    const shouldOmitToolChoice = typeof compatibleToolChoice === 'undefined';
-
-    let requestData = {
+    let requestData: BuiltResponsesCreateRequest['requestData'] = {
       ...(effectiveRequestModel ? { model: effectiveRequestModel } : {}),
       instructions: normalizeInstructions(request.systemInstructions),
       input,
@@ -1783,9 +1767,6 @@ export class OpenAIResponsesModel implements Model {
       top_p: request.modelSettings.topP,
       truncation: request.modelSettings.truncation,
       max_output_tokens: request.modelSettings.maxTokens,
-      ...(!shouldOmitToolChoice
-        ? { tool_choice: compatibleToolChoice as ToolChoiceOptions }
-        : {}),
       stream,
       text: responseFormat,
       store: request.modelSettings.store,
@@ -1806,8 +1787,41 @@ export class OpenAIResponsesModel implements Model {
       };
     }
 
-    const hasExplicitTools =
-      Array.isArray(requestData.tools) && requestData.tools.length > 0;
+    const outgoingTools = Array.isArray(requestData.tools)
+      ? requestData.tools
+      : [];
+    const hasExplicitTools = outgoingTools.length > 0;
+    const allowPromptSuppliedTools =
+      Boolean(request.prompt) &&
+      (requestData.tools === undefined || hasExplicitTools);
+    const sdkToolChoice = Object.prototype.hasOwnProperty.call(
+      requestData,
+      'tool_choice',
+    )
+      ? undefined
+      : request.modelSettings.toolChoice;
+    const toolChoice = getToolChoice(sdkToolChoice, {
+      tools: outgoingTools,
+      model: effectiveRequestModel,
+      allowPromptSuppliedComputerTool: allowPromptSuppliedTools,
+    });
+    assertSupportedToolChoice(toolChoice, outgoingTools, {
+      allowPromptSuppliedTools,
+    });
+    assertValidProgrammaticToolCallingConfiguration(toolChoice, outgoingTools, {
+      allowPromptSuppliedTools,
+    });
+    const compatibleToolChoice = getCompatibleToolChoice(
+      toolChoice,
+      outgoingTools,
+      {
+        allowPromptSuppliedTools,
+      },
+    );
+    if (compatibleToolChoice !== undefined) {
+      requestData.tool_choice = compatibleToolChoice;
+    }
+
     const promptMaySupplyTools =
       Boolean(request.prompt) &&
       requestData.tools === undefined &&
@@ -1975,25 +1989,39 @@ export class OpenAIResponsesModel implements Model {
       );
 
       let finalResponse: OpenAI.Responses.Response | undefined;
-      const outputItemsByIndex = new Map<number, Record<string, any>>();
+      const outputItemsByIndex = new Map<
+        number,
+        { item: Record<string, any>; previewCallId?: string }
+      >();
       for await (const event of response) {
         const eventType = (event as { type?: string }).type;
         const shouldEmitRawModelEvent = this._shouldEmitRawModelEvent(
           event as unknown as Record<string, any>,
         );
-        if (eventType === 'response.output_item.added') {
-          const outputItemAdded = event as unknown as {
-            output_index?: number;
-            item?: Record<string, any>;
-          };
+        let toolInput: protocol.StreamEventGenericItem['toolInput'];
+        if (event.type === 'response.output_item.added') {
+          const { output_index, item } = event;
+          if (typeof output_index === 'number' && item) {
+            if (shouldEmitRawModelEvent && !('agent' in event)) {
+              toolInput = getFunctionToolInputStart(item, request);
+            }
+            outputItemsByIndex.set(output_index, {
+              item,
+              previewCallId: toolInput?.callId,
+            });
+          }
+        } else if (event.type === 'response.function_call_arguments.delta') {
+          const output = outputItemsByIndex.get(event.output_index);
           if (
-            typeof outputItemAdded.output_index === 'number' &&
-            outputItemAdded.item
+            output?.previewCallId &&
+            output.item.id === event.item_id &&
+            !('agent' in event)
           ) {
-            outputItemsByIndex.set(
-              outputItemAdded.output_index,
-              outputItemAdded.item,
-            );
+            toolInput = {
+              type: 'delta',
+              callId: output.previewCallId,
+              delta: event.delta,
+            };
           }
         }
         if (eventType === 'response.created') {
@@ -2087,7 +2115,7 @@ export class OpenAIResponsesModel implements Model {
           const itemId = remainingEvent.item_id;
           const outputItem =
             typeof remainingEvent.output_index === 'number'
-              ? outputItemsByIndex.get(remainingEvent.output_index)
+              ? outputItemsByIndex.get(remainingEvent.output_index)?.item
               : undefined;
           if (
             this._shouldEmitOutputTextDelta(
@@ -2108,6 +2136,7 @@ export class OpenAIResponsesModel implements Model {
           yield {
             type: 'model',
             event: event,
+            ...(toolInput && { toolInput }),
             providerData: {
               rawModelEventSource: OPENAI_RESPONSES_RAW_MODEL_EVENT_SOURCE,
             },
