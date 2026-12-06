@@ -142,6 +142,9 @@ export type AgentToolOptions<
    * A function that extracts the output text from the agent. By default, runs with output
    * guardrail results or a handled error use the final output, including an empty string.
    * Other runs prefer text from the latest model response, falling back to the final output.
+   *
+   * When a nested run pauses for approval, the parent receives the interruptions.
+   * The extractor runs after the nested run completes.
    */
   customOutputExtractor?: (
     output: CompletedAgentToolInvocationRunResult<TContext, TAgent>,
@@ -360,10 +363,8 @@ export interface AgentConfiguration<
   handoffOutputTypeWarningEnabled?: boolean;
 
   /**
-   * The model implementation to use when invoking the LLM.
-   *
-   * By default, if not set, the agent will use the default model returned by
-   * getDefaultModel (currently "gpt-5.6-luna").
+   * The model name or `Model` instance for this agent. If omitted, the runner falls back
+   * to `RunConfig.model`. If both are unset, the runner passes an empty name to the provider.
    */
   model: string | Model;
 
@@ -1040,12 +1041,12 @@ export class Agent<
             );
           }
           let outputText: string;
-          if (typeof customOutputExtractor === 'function') {
+          if ((completedResult.interruptions?.length ?? 0) > 0) {
+            outputText = '';
+          } else if (typeof customOutputExtractor === 'function') {
             outputText = await customOutputExtractor(
               completedResultWithAgentToolInvocation,
             );
-          } else if ((completedResult.interruptions?.length ?? 0) > 0) {
-            outputText = '';
           } else {
             const outputGuardrailResult =
               completedResult.outputGuardrailResults?.at(-1);
@@ -1065,7 +1066,11 @@ export class Agent<
             const rawResponses = completedResult.rawResponses;
             const rawOutputText =
               rawResponses && rawResponses.length > 0
-                ? getOutputText(rawResponses[rawResponses.length - 1])
+                ? getOutputText(rawResponses[rawResponses.length - 1], {
+                    excludeCommentary:
+                      (completedResult.lastAgent?.outputType ??
+                        this.outputType) !== 'text',
+                  })
                 : undefined;
             const normalizedRawOutputText =
               typeof rawOutputText === 'string' && rawOutputText.trim() === ''

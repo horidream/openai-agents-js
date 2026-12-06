@@ -49,9 +49,15 @@ import {
   MCPTool,
 } from './mcpShared';
 import {
+  LISTED_TOOL_KEY,
+  PREPARE_TOOLS_LIST,
+  snapshotMcpTools,
+  type PreparedToolsList,
+  type WithListedToolKey,
   beginServerToolsCacheListing,
-  cachedMcpToolKeysByServer as _cachedToolKeysByServer,
-  cachedMcpTools as _cachedTools,
+  localToolsCache,
+  inheritGeneratedName,
+  discoveryToolsCache,
 } from './mcpToolCache';
 import { getToolCallParentSpanFromDetails } from './agentToolRunConfig';
 import {
@@ -87,10 +93,10 @@ export interface MCPCallToolOptions {
 
 const MCP_FUNCTION_TOOL_NAME_MAX_LENGTH = 64;
 const MCP_FUNCTION_TOOL_HASH_LENGTH = 8;
-
-function snapshotMcpTools(tools: MCPTool[]): MCPTool[] {
-  return structuredClone(tools);
-}
+// Discovery and the server can load separate CJS and ESM copies of core.
+const TOOLS_CACHE_SESSION_ID = Symbol.for(
+  'openai.agents.core.toolsCacheSessionId',
+);
 
 type PrefixedToolNameCandidate = {
   batchKey: string;
@@ -320,6 +326,7 @@ export class MCPServerStdio
   constructor(options: MCPServerStdioOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStdio(options);
+    inheritGeneratedName(this, MCPServerStdio.prototype, this.underlying);
   }
   get name(): string {
     return this.underlying.name;
@@ -342,13 +349,14 @@ export class MCPServerStdio
   }
   async listTools(): Promise<MCPTool[]> {
     const listingGeneration = this.toolsLifecycle.beginListing();
-    if (this.cacheToolsList && this._cachedTools) {
+    const cache = localToolsCache(this);
+    if (this._cachedTools && cache?.has(this._cachedTools)) {
       return snapshotMcpTools(this._cachedTools);
     }
     const tools = await this.underlying.listTools();
     this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
-    if (this.cacheToolsList) {
-      this._cachedTools = snapshotMcpTools(tools);
+    if (cache) {
+      this._cachedTools = cache.store(snapshotMcpTools(tools));
       return snapshotMcpTools(this._cachedTools);
     }
     return snapshotMcpTools(tools);
@@ -399,6 +407,14 @@ export class MCPServerStreamableHttp
   constructor(options: MCPServerStreamableHttpOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStreamableHttp(options);
+    inheritGeneratedName(
+      this,
+      MCPServerStreamableHttp.prototype,
+      this.underlying,
+    );
+  }
+  private get [TOOLS_CACHE_SESSION_ID](): string | undefined {
+    return this.sessionId;
   }
   private clearLocalToolsCache(): void {
     this._cachedTools = undefined;
@@ -428,29 +444,34 @@ export class MCPServerStreamableHttp
   }
   async listTools(): Promise<MCPTool[]> {
     const listingGeneration = this.toolsLifecycle.beginListing();
-    const sessionId = this.sessionId;
-    if (sessionId === undefined) {
-      this.toolsLifecycle.invalidate();
-      await this.invalidateToolsCaches();
-      const tools = await this.underlying.listTools();
-      return snapshotMcpTools(tools);
-    }
-
+    const sessionId = this[TOOLS_CACHE_SESSION_ID];
+    const cache = localToolsCache(this);
     if (
-      this.cacheToolsList &&
+      sessionId !== undefined &&
       this._cachedTools &&
+      cache?.has(this._cachedTools) &&
       this._cachedToolsSessionId === sessionId
     ) {
       return snapshotMcpTools(this._cachedTools);
     }
-    const tools = await this.underlying.listTools();
+    const transport: BaseMCPServerStreamableHttp & {
+      [PREPARE_TOOLS_LIST]?: (
+        allowCachedTools: boolean,
+      ) => Promise<PreparedToolsList>;
+    } = this.underlying as BaseMCPServerStreamableHttp;
+    const listing: PreparedToolsList = transport[PREPARE_TOOLS_LIST]
+      ? await transport[PREPARE_TOOLS_LIST](sessionId !== undefined)
+      : { tools: await transport.listTools() };
     this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
-    if (this.cacheToolsList) {
-      this._cachedTools = snapshotMcpTools(tools);
+    const snapshot = snapshotMcpTools(listing.tools);
+    cache?.store(snapshot);
+    listing.publish?.(snapshot, cache !== undefined);
+    if (cache && sessionId !== undefined) {
+      this._cachedTools = snapshot;
       this._cachedToolsSessionId = sessionId;
-      return snapshotMcpTools(this._cachedTools);
+      return snapshotMcpTools(snapshot);
     }
-    return snapshotMcpTools(tools);
+    return snapshot;
   }
   async callTool(
     toolName: string,
@@ -510,6 +531,7 @@ export class MCPServerSSE
   constructor(options: MCPServerSSEOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerSSE(options);
+    inheritGeneratedName(this, MCPServerSSE.prototype, this.underlying);
   }
   get name(): string {
     return this.underlying.name;
@@ -532,13 +554,14 @@ export class MCPServerSSE
   }
   async listTools(): Promise<MCPTool[]> {
     const listingGeneration = this.toolsLifecycle.beginListing();
-    if (this.cacheToolsList && this._cachedTools) {
+    const cache = localToolsCache(this);
+    if (this._cachedTools && cache?.has(this._cachedTools)) {
       return snapshotMcpTools(this._cachedTools);
     }
     const tools = await this.underlying.listTools();
     this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
-    if (this.cacheToolsList) {
-      this._cachedTools = snapshotMcpTools(tools);
+    if (cache) {
+      this._cachedTools = cache.store(snapshotMcpTools(tools));
       return snapshotMcpTools(this._cachedTools);
     }
     return snapshotMcpTools(tools);
@@ -636,10 +659,18 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
     runContext,
   });
   const serverName = server.name;
-  // Use cache key generator injected from the outside, or the default if absent.
-  const cachedMcpTools = server.cacheToolsList
-    ? _cachedTools[cacheKey]
-    : undefined;
+  const skipSharedCache =
+    TOOLS_CACHE_SESSION_ID in server &&
+    server[TOOLS_CACHE_SESSION_ID] === undefined;
+  const cache = skipSharedCache
+    ? undefined
+    : discoveryToolsCache(
+        server,
+        serverName,
+        cacheKey,
+        !!generateMCPToolCacheKey,
+      );
+  const cachedMcpTools = cache?.tools;
   const cacheListing = beginServerToolsCacheListing(serverName);
 
   const listToolsForServer = async (
@@ -708,12 +739,8 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
       span.spanData.result = mcpTools.map((t) => t.name);
     }
     // Cache discovery only; filter decisions belong to the current lookup.
-    if (!cachedMcpTools && server.cacheToolsList && cacheListing.isCurrent()) {
-      _cachedTools[cacheKey] = snapshotMcpTools(fetchedMcpTools);
-      if (!_cachedToolKeysByServer[serverName]) {
-        _cachedToolKeysByServer[serverName] = new Set();
-      }
-      _cachedToolKeysByServer[serverName].add(cacheKey);
+    if (server.cacheToolsList && cacheListing.isCurrent()) {
+      cache?.store?.(fetchedMcpTools);
     }
     return snapshotMcpTools(mcpTools);
   };
@@ -1211,6 +1238,7 @@ export function mcpToFunctionTool(
   options: MCPFunctionToolConversionOptions = {},
 ) {
   const rawToolName = mcpTool.name;
+  const listedToolKey = (mcpTool as WithListedToolKey)[LISTED_TOOL_KEY];
   const toolName = options.toolNameOverride ?? rawToolName;
   const binding = {
     serverName: getMcpServerExternalName(server.name),
@@ -1272,9 +1300,13 @@ export function mcpToFunctionTool(
     const meta = runContext
       ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
-    const callOptions = details?.signal
-      ? { signal: details.signal }
-      : undefined;
+    const callOptions =
+      listedToolKey || details?.signal
+        ? {
+            ...(details?.signal && { signal: details.signal }),
+            ...(listedToolKey && { [LISTED_TOOL_KEY]: listedToolKey }),
+          }
+        : undefined;
     const useFullResult =
       (server.useStructuredContent === true ||
         server.customDataExtractor !== undefined) &&
@@ -1444,10 +1476,10 @@ export interface BaseMCPServerStdioOptions {
   /**
    * Maximum successful pages per automatic `listTools()` call. Must be a positive
    * integer; defaults to 64. Set a higher limit for larger listings.
-   * A terminal page at the limit succeeds; a fresh continuation at the limit
-   * rejects without returning or
-   * caching partial tools. Existing cursor-cycle handling is unchanged: modern
-   * clients end listing on a repeated cursor; legacy clients reject it.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
    * Request retries do not reset this budget. Does not limit page size or explicit
    * resource pagination. Configure this option when constructing the server.
    */
@@ -1498,10 +1530,10 @@ export interface MCPServerStreamableHttpOptions {
   /**
    * Maximum successful pages per automatic `listTools()` call. Must be a positive
    * integer; defaults to 64. Set a higher limit for larger listings.
-   * A terminal page at the limit succeeds; a fresh continuation at the limit
-   * rejects without returning or
-   * caching partial tools. Existing cursor-cycle handling is unchanged: modern
-   * clients end listing on a repeated cursor; legacy clients reject it.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
    * Request retries do not reset this budget. Does not limit page size or explicit
    * resource pagination. Configure this option when constructing the server.
    */
@@ -1563,10 +1595,10 @@ export interface MCPServerSSEOptions {
   /**
    * Maximum successful pages per automatic `listTools()` call. Must be a positive
    * integer; defaults to 64. Set a higher limit for larger listings.
-   * A terminal page at the limit succeeds; a fresh continuation at the limit
-   * rejects without returning or
-   * caching partial tools. Existing cursor-cycle handling is unchanged: modern
-   * clients end listing on a repeated cursor; legacy clients reject it.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
    * Request retries do not reset this budget. Does not limit page size or explicit
    * resource pagination. Configure this option when constructing the server.
    */

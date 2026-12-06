@@ -221,6 +221,7 @@ export interface OpenAIResponsesCompactionAwareSession extends Session {
       items: AgentInputItem[];
       responseId?: string;
       reasoningItemIdPolicy?: 'preserve' | 'omit';
+      replayedRetainedUsers?: true;
     },
   ):
     | Promise<OpenAIResponsesCompactionResult | null>
@@ -239,6 +240,15 @@ export interface OpenAIResponsesCompactionAwareSession extends Session {
  * it to reject replacement of stored history omitted by input callbacks or filters.
  */
 export interface OpenAIResponsesCompactionOwnershipAwareSession extends OpenAIResponsesCompactionAwareSession {
+  /** @internal Preserve the identity of a paused local call and its result in storage. */
+  prepareCompactionApprovalForPersistence?(
+    item: AgentInputItem,
+    approvalId: string,
+  ): AgentInputItem;
+
+  /** @internal Preserve pause identity when comparing an unacknowledged append with storage. */
+  preparePendingWriteForComparison?(items: AgentInputItem[]): AgentInputItem[];
+
   getItemsWithCompactionOwnership(
     runContext?: RunContext<any>,
   ): Promise<{ items: AgentInputItem[]; ownership: object }>;

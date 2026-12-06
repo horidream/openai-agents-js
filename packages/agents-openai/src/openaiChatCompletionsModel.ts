@@ -10,12 +10,14 @@ import {
   setCurrentSpan,
 } from '@openai/agents-core';
 import type {
+  GenerationSpanData,
   ModelRetryAdvice,
   ModelRetryAdviceRequest,
   ModelRequest,
   ModelResponse,
   ResponseStreamEvent,
   SerializedOutputType,
+  Span,
   UsageInput,
 } from '@openai/agents-core';
 import OpenAI from 'openai';
@@ -28,8 +30,6 @@ import type {
   ResponseFormatJSONSchema,
   ResponseFormatJSONObject,
 } from 'openai/resources/shared';
-import { Span } from '@openai/agents-core/dist/tracing/spans';
-import { GenerationSpanData } from '@openai/agents-core/dist/tracing/spans';
 import { convertChatCompletionsStreamToResponses } from './openaiChatCompletionsStreaming';
 import {
   getCompatibleToolChoice,
@@ -739,6 +739,21 @@ export class OpenAIChatCompletionsModel implements Model {
       | (OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming &
           Record<string, unknown>);
 
+    // Keep the existing mapping for compatible providers, explicit overrides, and predicted outputs.
+    const { maxTokens } = request.modelSettings;
+    const tokenLimitField =
+      maxTokens !== undefined &&
+      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') &&
+      ![
+        'max_tokens',
+        'max_completion_tokens',
+        'prediction',
+        'predictive_response',
+        'speculative_completion',
+      ].some((key) => Object.prototype.hasOwnProperty.call(providerData, key))
+        ? 'max_completion_tokens'
+        : 'max_tokens';
+
     const requestData: ChatCompletionRequestParams = {
       model: this.#model,
       messages,
@@ -747,7 +762,7 @@ export class OpenAIChatCompletionsModel implements Model {
       top_p: request.modelSettings.topP,
       frequency_penalty: request.modelSettings.frequencyPenalty,
       presence_penalty: request.modelSettings.presencePenalty,
-      max_tokens: request.modelSettings.maxTokens,
+      [tokenLimitField]: maxTokens,
       tool_choice: getCompatibleToolChoice(
         request.modelSettings.toolChoice,
         tools,
@@ -906,6 +921,9 @@ function toResponseUsage(
     total_tokens: usage.total_tokens,
     input_tokens_details: {
       cached_tokens: usage.prompt_tokens_details?.cached_tokens || 0,
+      ...(typeof usage.prompt_tokens_details?.cache_write_tokens === 'number'
+        ? { cache_write_tokens: usage.prompt_tokens_details.cache_write_tokens }
+        : {}),
     },
     output_tokens_details: {
       reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens || 0,

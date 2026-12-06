@@ -129,7 +129,7 @@ import {
   OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
 } from './runner/outputGuardrailBlockedMessage';
 import type { OutputGuardrailBlockedMessage } from './runner/outputGuardrailBlockedMessage';
-import { prepareTurn } from './runner/turnPreparation';
+import { bindGuardrailReplay, prepareTurn } from './runner/turnPreparation';
 import type { NextStep } from './runner/steps';
 import {
   commitPendingInput,
@@ -317,9 +317,9 @@ export type ToolNotFoundBehavior = 'raise_error' | 'return_error_to_model';
  */
 export type RunConfig = {
   /**
-   * The model to use for the entire agent run. If set, will override the model set on every
-   * agent. String model names are resolved with the configured modelProvider, or the default
-   * model provider if no explicit provider is configured.
+   * The default model for agents that omit `model`. Each agent's own model name or `Model`
+   * instance takes precedence, including after a handoff. The configured `modelProvider`
+   * (or the default provider) resolves model names. The runner uses instances directly.
    */
   model?: string | Model;
 
@@ -940,6 +940,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             // When the server tracks conversation state we only send the new turn inputs;
             // previous messages are recovered via conversationId/previousResponseId.
             includeHistoryInPreparedInput: !serverManagesConversation,
+            hasCallModelInputFilter,
             preserveDroppedNewItems: serverManagesConversation,
             reasoningItemIdPolicy,
           },
@@ -1298,6 +1299,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               : options.maxTurns,
           );
       bindSessionCompactionState(state, sessionCompaction);
+      if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
         state._agentToolInvocation = undefined;
@@ -1841,36 +1843,41 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             };
             const previousPersistedCount = state._currentTurnPersistedItemCount;
             const previousGeneratedCount = state._generatedItems.length;
-            const { turnInput, pendingInputItems, pendingInputSourceItems } =
-              await prepareTurn({
-                state,
-                input: state._originalInput,
-                generatedItems: state._generatedItems,
-                isResumedState,
-                preserveTurnPersistenceOnResume,
-                continuingInterruptedTurn: wasContinuingInterruptedTurn,
-                serverConversationTracker,
-                inputGuardrailDefs: this.inputGuardrailDefs,
-                guardrailHandlers: {
-                  onParallelPromise: guardrailTracker.setPromise,
-                  onParallelError: guardrailTracker.setError,
-                },
-                emitAgentStart: (context, agent, inputItems) => {
-                  this.emit('agent_start', context, agent, inputItems);
-                },
-                onAgentSpanReady: useTaskAndTurnSpans
-                  ? (turn, agentName) => {
-                      currentTurnSpan = ensureTurnSpan(
-                        currentTurnSpan,
-                        turn,
-                        agentName,
-                        state._currentAgentSpan,
-                      );
-                      setRunStateTurnSpanParent(state, currentTurnSpan.span);
-                    }
-                  : undefined,
-                agentSpanParent: taskSpan?.span ?? invocationSpanParent,
-              });
+            const {
+              turnInput,
+              pendingInputItems,
+              pendingInputSourceItems,
+              replayedRetainedUsers,
+            } = await prepareTurn({
+              state,
+              input: state._originalInput,
+              generatedItems: state._generatedItems,
+              isResumedState,
+              preserveTurnPersistenceOnResume,
+              continuingInterruptedTurn: wasContinuingInterruptedTurn,
+              serverConversationTracker,
+              inputGuardrailDefs: this.inputGuardrailDefs,
+              guardrailHandlers: {
+                onParallelPromise: guardrailTracker.setPromise,
+                onParallelError: guardrailTracker.setError,
+                onParallelTripwire: guardrailTracker.markTripwireTriggered,
+              },
+              emitAgentStart: (context, agent, inputItems) => {
+                this.emit('agent_start', context, agent, inputItems);
+              },
+              onAgentSpanReady: useTaskAndTurnSpans
+                ? (turn, agentName) => {
+                    currentTurnSpan = ensureTurnSpan(
+                      currentTurnSpan,
+                      turn,
+                      agentName,
+                      state._currentAgentSpan,
+                    );
+                    setRunStateTurnSpanParent(state, currentTurnSpan.span);
+                  }
+                : undefined,
+              agentSpanParent: taskSpan?.span ?? invocationSpanParent,
+            });
             if (
               preserveTurnPersistenceOnResume &&
               state._currentTurn > previousTurn &&
@@ -2031,6 +2038,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               options.session,
               state,
               preparedCall.modelInput.input,
+              replayedRetainedUsers,
             );
             const pendingModelResponse = getResponseWithRetry(
               preparedCall.model,
@@ -2038,6 +2046,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, state, recordUsage),
+                canRetry: guardrailTracker.canRetry,
                 ...(serverConversationTracker
                   ? {
                       onPossiblyAcceptedRequestFailure: () =>
@@ -2167,6 +2176,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               state,
               turnResult,
               agent: state._currentAgent,
+              session: serverManagesConversation ? undefined : options.session,
               toolsUsed: state._lastProcessedResponse?.toolsUsed ?? [],
               resetTurnPersistence: !isResumedState,
             });
@@ -2903,6 +2913,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             inputGuardrailDefs: this.inputGuardrailDefs,
             guardrailHandlers: {
               onParallelPromise: guardrailTracker.setPromise,
+              onParallelTripwire: guardrailTracker.markTripwireTriggered,
               onParallelError: (err) => {
                 guardrailTracker.setError(err);
               },
@@ -3182,6 +3193,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             options.session,
             result.state,
             preparedCall.modelInput.input,
+            preparedTurn.replayedRetainedUsers,
           );
           try {
             for await (const event of getStreamedResponseWithRetry(
@@ -3190,6 +3202,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, result.state, recordUsage),
+                canRetry: guardrailTracker.canRetry,
                 onModelTimeout: () => {
                   timedOutModelCallFailed = true;
                 },
@@ -3240,6 +3253,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   output: parsed.response.output,
                   responseId: parsed.response.id,
                   requestId: parsed.response.requestId,
+                  ...(parsed.response.providerData !== undefined
+                    ? { providerData: parsed.response.providerData }
+                    : {}),
                   ...(rawUsage !== undefined ? { rawUsage } : {}),
                 };
                 result.state._lastTurnResponse = finalResponse;
@@ -3399,6 +3415,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             state: result.state,
             turnResult,
             agent: currentAgent,
+            session: serverManagesConversation ? undefined : options.session,
             toolsUsed: processedResponse.toolsUsed,
             resetTurnPersistence: !isResumedState,
             onStepItems: (step) => {
@@ -3593,6 +3610,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               : options.maxTurns,
           );
       bindSessionCompactionState(state, sessionCompaction);
+      if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
         state._agentToolInvocation = undefined;

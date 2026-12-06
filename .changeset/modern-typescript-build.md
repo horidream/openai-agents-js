@@ -6,4 +6,4 @@
 '@openai/agents-realtime': patch
 ---
 
-Update compatible dependencies and preserve nested response usage details with the existing bounded schema.
+fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.

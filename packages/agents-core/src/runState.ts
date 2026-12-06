@@ -208,8 +208,9 @@ import {
  *   unresolved environment references cannot be consumed by older SDKs that
  *   would resolve them in the runner process.
  * - 1.25: Distinguishes callback-facing JSON values from display-only tool outputs on approval resume.
+ * - 1.26: Preserves exact approval decisions independently of tool defaults.
  */
-export const CURRENT_SCHEMA_VERSION = '1.25' as const;
+export const CURRENT_SCHEMA_VERSION = '1.26' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.0',
   '1.1',
@@ -236,6 +237,7 @@ export const SUPPORTED_SCHEMA_VERSIONS = [
   '1.22',
   '1.23',
   '1.24',
+  '1.25',
   CURRENT_SCHEMA_VERSION,
 ] as const;
 type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
@@ -272,7 +274,11 @@ function schemaVersionSupportsV120State(
 function schemaVersionSupportsV124State(
   schemaVersion: SupportedSchemaVersion,
 ): boolean {
-  return schemaVersion === '1.24' || schemaVersion === CURRENT_SCHEMA_VERSION;
+  return (
+    schemaVersion === '1.24' ||
+    schemaVersion === '1.25' ||
+    schemaVersion === CURRENT_SCHEMA_VERSION
+  );
 }
 
 function schemaVersionSupportsV116State(
@@ -1609,6 +1615,7 @@ const itemSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('tool_call_item'),
     rawItem: protocol.ToolCallItem.or(protocol.HostedToolCallItem),
+    compactionApprovalId: z.string().optional(),
     agent: serializedAgentSchema,
     functionToolStateKey: z.string().optional(),
   }),
@@ -1623,6 +1630,7 @@ const itemSchema = z.discriminatedUnion('type', [
     callbackOutputFormat: z.enum(['json', 'display']).optional(),
     customData: z.record(z.string(), z.any()).optional(),
     executionStatus: z.literal('executed').optional(),
+    compactionApprovalId: z.string().optional(),
   }),
   z.object({
     type: z.literal('reasoning_item'),
@@ -2010,7 +2018,25 @@ const approvalRecordSchema = z.object({
   rejected: z.array(z.string()).or(z.boolean()),
   messages: z.record(z.string(), z.string()).optional(),
   stickyRejectMessage: z.string().optional(),
+  defaultDecision: z.boolean().optional(),
 });
+
+function hasIndependentApprovalDefaults(
+  context: z.infer<typeof SerializedRunState>['context'],
+): boolean {
+  const maps = [
+    context.approvals,
+    context.hostedMcpApprovals,
+    context.legacyFunctionApprovals,
+    ...(context.functionApprovals ?? []).map((entry) => entry.approvals),
+    ...(context.approvalInvocations ?? []).map((entry) => entry.approvals),
+  ];
+  return maps.some(
+    (map) =>
+      map &&
+      Object.values(map).some((record) => record.defaultDecision !== undefined),
+  );
+}
 
 const canonicalFunctionToolStateKeySchema = z
   .string()
@@ -3782,6 +3808,13 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     if (
       nestedVersions.has(CURRENT_SCHEMA_VERSION) ||
+      hasIndependentApprovalDefaults(state.context)
+    ) {
+      return state;
+    }
+    state.$schemaVersion = '1.25';
+    if (
+      nestedVersions.has('1.25') ||
       state.generatedItems.some(
         (item) =>
           item.type === 'tool_call_output_item' &&
@@ -3903,6 +3936,7 @@ async function buildRunStateFromString<
     hasOwnProperty(jsonResult, 'currentTurnSessionWriteCompactedItemCount');
   const stateJson = SerializedRunState.parse(jsonResult);
   if (
+    currentSchemaVersion !== '1.25' &&
     currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
     stateJson.generatedItems.some(
       (item) =>
@@ -3913,6 +3947,14 @@ async function buildRunStateFromString<
     throw new UserError(
       'This RunState schema version does not support callback output provenance.',
     );
+  if (
+    currentSchemaVersion !== CURRENT_SCHEMA_VERSION &&
+    hasIndependentApprovalDefaults(stateJson.context)
+  ) {
+    throw new UserError(
+      'This RunState schema version does not support independent approval defaults.',
+    );
+  }
   assertSchemaVersionSupportsStructuredToolOutputs(
     currentSchemaVersion as SupportedSchemaVersion,
     stateJson,
@@ -6701,6 +6743,12 @@ function serializeRunItem(
   forCallback = false,
 ): z.infer<typeof itemSchema> {
   const serialized = item.toJSON() as any;
+  if (
+    (item.type === 'tool_call_item' || item.type === 'tool_call_output_item') &&
+    item._compactionApprovalId
+  ) {
+    serialized.compactionApprovalId = item._compactionApprovalId;
+  }
   if (item instanceof RunToolCallOutputItem) {
     const output = normalizeJsonCompatibleValue(item.output, forCallback);
     if (output !== INVALID_JSON_COMPATIBLE_VALUE) serialized.output = output;
@@ -6893,12 +6941,16 @@ export function deserializeItem(
         serializedItem.rawItem,
         resolveSerializedAgent(serializedItem.agent, agentMap),
       );
-    case 'tool_call_item':
-      return new RunToolCallItem(
+    case 'tool_call_item': {
+      const item = new RunToolCallItem(
         serializedItem.rawItem,
         resolveSerializedAgent(serializedItem.agent, agentMap),
         serializedItem.functionToolStateKey,
       );
+      if (serializedItem.compactionApprovalId)
+        item._compactionApprovalId = serializedItem.compactionApprovalId;
+      return item;
+    }
     case 'tool_call_output_item': {
       const item = new RunToolCallOutputItem(
         serializedItem.rawItem,
@@ -6907,6 +6959,8 @@ export function deserializeItem(
         serializedItem.customData,
         serializedItem.executionStatus,
       );
+      if (serializedItem.compactionApprovalId)
+        item._compactionApprovalId = serializedItem.compactionApprovalId;
       if (
         serializedItem.callbackOutputFormat === 'display' ||
         (serializedItem.callbackOutputFormat === undefined &&
@@ -7186,6 +7240,11 @@ function resolveLegacyHostedMcpApproval(
   requestId: string,
   restoreStickyDecisions: boolean,
 ): boolean | undefined {
+  // Legacy sticky rejection remains fail-closed, and an exact denial must
+  // never turn into approval while migrating a sticky approval.
+  if (Array.isArray(legacy.rejected) && legacy.rejected.includes(requestId)) {
+    return false;
+  }
   const stickyApproval = restoreStickyDecisions && legacy.approved === true;
   const stickyRejection = restoreStickyDecisions && legacy.rejected === true;
   if (stickyApproval || stickyRejection) {
@@ -7194,11 +7253,10 @@ function resolveLegacyHostedMcpApproval(
 
   const exactApproval =
     Array.isArray(legacy.approved) && legacy.approved.includes(requestId);
-  const exactRejection =
-    Array.isArray(legacy.rejected) && legacy.rejected.includes(requestId);
-  if (exactApproval || exactRejection) {
-    return exactApproval;
+  if (exactApproval) {
+    return true;
   }
+
   return undefined;
 }
 

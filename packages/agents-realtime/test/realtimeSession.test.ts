@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import type { RealtimeItem } from '../src/items';
@@ -62,10 +62,15 @@ describe('RealtimeSession', () => {
   let session: RealtimeSession;
 
   beforeEach(async () => {
+    vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', undefined);
     transport = new FakeTransport();
     const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
     session = new RealtimeSession(agent, { transport });
     await session.connect({ apiKey: 'test' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('rejects programmatic function tools before connecting', async () => {
@@ -420,6 +425,23 @@ describe('RealtimeSession', () => {
     expect(warnSpy).not.toHaveBeenCalled();
     warnSpy.mockRestore();
   });
+
+  it.each([
+    ['1', null],
+    ['true', null],
+    ['0', { workflow_name: 'test' }],
+  ])(
+    'applies OPENAI_AGENTS_DISABLE_TRACING=%s to Realtime tracing',
+    async (flag, expected) => {
+      vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', flag);
+      transport.connectCalls = [];
+      session.options.workflowName = 'test';
+      await session.connect({ apiKey: 'test' });
+      expect(transport.connectCalls[0]?.initialSessionConfig?.tracing).toEqual(
+        expected,
+      );
+    },
+  );
 
   it('connects with MCP tools when tracing is disabled', async () => {
     const mcpServer = new FakeMCPServer();
@@ -1148,6 +1170,59 @@ describe('RealtimeSession', () => {
     expect(errors[1].error.message).toBe('delete');
     filterSpy.mockRestore();
   });
+
+  it.each(['tools', 'instructions'] as const)(
+    'ignores an agent update still preparing %s when the session reconnects',
+    async (pending) => {
+      let started!: () => void;
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => (started = resolve));
+      const released = new Promise<void>((resolve) => (release = resolve));
+      async function pause() {
+        started();
+        await released;
+      }
+      const initial = new RealtimeAgent({
+        name: 'First',
+        instructions: 'First',
+      });
+      const next = new RealtimeAgent({
+        name: 'Next',
+        instructions: async () => {
+          if (pending === 'instructions') await pause();
+          return 'Next';
+        },
+        tools: [
+          tool({
+            name: 'next_only',
+            description: 'Only available to the next agent',
+            parameters: z.object({}),
+            isEnabled: async () => {
+              if (pending === 'tools') await pause();
+              return true;
+            },
+            execute: async () => 'done',
+          }),
+        ],
+      });
+      const transport = new FakeTransport();
+      const session = new RealtimeSession(initial, { transport });
+      await session.connect({ apiKey: 'test' });
+      const updating = session.updateAgent(next);
+      await waiting;
+      session.close();
+      await session.connect({ apiKey: 'test' });
+      release();
+      await updating;
+
+      expect(session.currentAgent).toBe(initial);
+      expect(
+        transport.connectCalls.at(-1)?.initialSessionConfig?.instructions,
+      ).toBe('First');
+      expect(transport.updateSessionConfigCalls).toHaveLength(0);
+      session.close();
+    },
+  );
 
   it('does not apply a handoff that resolves after reconnecting', async () => {
     let markHandoffStarted: () => void = () => {};

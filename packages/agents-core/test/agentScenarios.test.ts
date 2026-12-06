@@ -867,6 +867,121 @@ describe('Agent scenarios (examples and docs patterns)', () => {
   });
 
   it.each([
+    ['non-streaming', false],
+    ['streaming', true],
+  ] as const)(
+    'defers customOutputExtractor until a paused nested run completes (%s)',
+    async (_label, stream) => {
+      const execute = vi.fn(
+        async ({ amount }: { amount: number }) => `refunded ${amount}`,
+      );
+      const issueRefund = tool({
+        name: 'issue_refund',
+        description: 'Issue a refund',
+        parameters: z.object({ amount: z.number() }),
+        needsApproval: true,
+        execute,
+      });
+
+      const nestedModel = new RecordingModel();
+      nestedModel.addMultipleTurnOutputs([
+        [
+          functionToolCall(
+            'issue_refund',
+            JSON.stringify({ amount: 500 }),
+            'inner-call',
+          ),
+        ],
+        [textMessage(JSON.stringify({ summary: 'refund issued' }))],
+      ]);
+      const billing = new Agent({
+        name: 'Billing',
+        model: nestedModel,
+        tools: [issueRefund],
+        outputType: z.object({ summary: z.string() }),
+      });
+
+      // Reads finalOutput without guarding, which throws on a paused run.
+      const customOutputExtractor = vi.fn(
+        (result: { finalOutput: { summary: string } }) =>
+          result.finalOutput.summary.toUpperCase(),
+      );
+      const billingTool = billing.asTool({
+        toolName: 'billing',
+        toolDescription: 'Billing specialist',
+        customOutputExtractor,
+        onStream: stream ? () => {} : undefined,
+      });
+
+      const outerModel = new RecordingModel();
+      outerModel.addMultipleTurnOutputs([
+        [
+          functionToolCall(
+            'billing',
+            JSON.stringify({ input: 'refund order 42' }),
+            'outer-call',
+          ),
+        ],
+        [textMessage('Outer done')],
+      ]);
+      const triage = new Agent({
+        name: 'Triage',
+        model: outerModel,
+        tools: [billingTool],
+      });
+
+      const runner = new Runner({ tracingDisabled: true });
+      const runOnce = async (input: string | RunState<any, any>) => {
+        if (!stream) {
+          return runner.run(triage, input);
+        }
+        const streamed = await runner.run(triage, input, { stream: true });
+        await streamed.completed;
+        return streamed;
+      };
+
+      const first = await runOnce('refund my order');
+
+      expect(first.interruptions).toHaveLength(1);
+      expect(first.interruptions[0]?.agent.name).toBe('Billing');
+      expect(first.interruptions[0]?.name).toBe('issue_refund');
+      expect(customOutputExtractor).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(outerModel.calls).toHaveLength(1);
+      expect(
+        first.newItems.filter((item) => item.type === 'tool_call_output_item'),
+      ).toEqual([]);
+      expect(first.state.hasPendingAgentToolRun('billing', 'outer-call')).toBe(
+        true,
+      );
+
+      const restored = await RunState.fromString(
+        triage,
+        first.state.toString(),
+      );
+      restored.approve(restored.getInterruptions()[0]!);
+      const resumed = await runOnce(restored);
+
+      expect(resumed.interruptions ?? []).toHaveLength(0);
+      expect(resumed.finalOutput).toBe('Outer done');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(customOutputExtractor).toHaveBeenCalledTimes(1);
+      expect(customOutputExtractor.mock.calls[0]?.[0].finalOutput).toEqual({
+        summary: 'refund issued',
+      });
+      expect(outerModel.lastTurnArgs?.input).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'function_call_result',
+            callId: 'outer-call',
+            output: { type: 'text', text: 'REFUND ISSUED' },
+          }),
+        ]),
+      );
+    },
+  );
+
+  it.each([
     ['current schema after restoration', 'after restoration', false],
     ['legacy schema before serialization', 'before serialization', true],
     ['legacy schema after restoration', 'after restoration', true],
@@ -2558,13 +2673,12 @@ describe('Agent scenarios (examples and docs patterns)', () => {
   });
 
   it('runs apply_patch tool calls and exposes editor output to the model', async () => {
-    const operations: protocol.ApplyPatchOperation[] = [];
     const editor = {
       createFile: async () => {},
-      updateFile: async (operation: protocol.ApplyPatchOperation) => {
-        operations.push(operation);
-        return { status: 'completed' as const, output: 'updated' };
-      },
+      updateFile: vi.fn(async () => ({
+        status: 'completed' as const,
+        output: 'updated',
+      })),
       deleteFile: async () => {},
     };
     const applyPatch = applyPatchTool({ name: 'apply_patch', editor });
@@ -2595,7 +2709,14 @@ describe('Agent scenarios (examples and docs patterns)', () => {
 
     const result = await run(agent, 'apply patch');
     expect(result.finalOutput).toBe('patched');
-    expect(operations).toHaveLength(1);
+    expect(editor.updateFile).toHaveBeenCalledTimes(1);
+    expect(editor.updateFile).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'update_file', path: 'README.md' }),
+      expect.objectContaining({
+        runContext: expect.any(RunContext),
+        toolCallId: callId,
+      }),
+    );
 
     const secondInput = model.calls[1]?.request.input;
     expect(Array.isArray(secondInput)).toBe(true);
@@ -2608,6 +2729,58 @@ describe('Agent scenarios (examples and docs patterns)', () => {
       expect(patchOutputs[0].callId).toBe(callId);
       expect(patchOutputs[0].output).toBe('updated');
     }
+  });
+
+  it('passes the approved apply_patch call ID to the editor after serialized resume', async () => {
+    const editor = {
+      createFile: async () => {},
+      updateFile: async () => {},
+      deleteFile: vi.fn(async () => {}),
+    };
+    const approvalCallIds: (string | undefined)[] = [];
+    const model = new RecordingModel();
+    model.addMultipleTurnOutputs([
+      [
+        applyPatchCall(
+          { type: 'delete_file', path: 'notes.txt' },
+          'call_patch',
+        ),
+      ],
+      [textMessage('Done.')],
+    ]);
+    const agent = new Agent({
+      name: 'patcher',
+      model,
+      tools: [
+        applyPatchTool({
+          editor,
+          needsApproval: async (_runContext, _operation, callId) => {
+            approvalCallIds.push(callId);
+            return true;
+          },
+        }),
+      ],
+    });
+
+    const first = await run(agent, 'Clean up.');
+    expect(approvalCallIds).toEqual(['call_patch']);
+    expect(editor.deleteFile).not.toHaveBeenCalled();
+
+    const state = await RunState.fromString(agent, first.state.toString());
+    const interruptions = state.getInterruptions();
+    expect(interruptions).toHaveLength(1);
+    state.approve(interruptions[0]);
+    const resumed = await run(agent, state);
+
+    expect(resumed.finalOutput).toBe('Done.');
+    expect(editor.deleteFile).toHaveBeenCalledTimes(1);
+    expect(editor.deleteFile).toHaveBeenCalledWith(
+      { type: 'delete_file', path: 'notes.txt' },
+      expect.objectContaining({
+        runContext: expect.any(RunContext),
+        toolCallId: 'call_patch',
+      }),
+    );
   });
 
   it('cancels streaming mid-output when consumer aborts', async () => {

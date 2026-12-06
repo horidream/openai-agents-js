@@ -73,6 +73,8 @@ type EvaluateRetryParams = {
 };
 
 type ModelRetryHandlers = {
+  /** Synchronous so a guardrail cannot trip between the check and the next call. */
+  canRetry?: () => boolean;
   onModelFailureUsage?: (usage: Usage) => void;
   onModelTimeout?: () => void;
   onPossiblyAcceptedRequestFailure?: () => void;
@@ -1287,6 +1289,9 @@ export async function getResponseWithRetry(
 
         try {
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
+          if (handlers.canRetry?.() === false) {
+            throw error;
+          }
         } catch (retryDelayError) {
           markPossiblyAcceptedFailure();
           throw retryDelayError;
@@ -1407,6 +1412,10 @@ export async function* getStreamedResponseWithRetry(
           throwIfTimedModelCallParentAborted(request.signal, timeoutMs);
           throw retryAdviceError;
         }
+        // Policy may approve an ambiguous timeout, but the provider's
+        // explicit unsafe stream verdict must survive timeout normalization.
+        const allowUnsafeStreamReplayApproval =
+          attemptScope.timedOut() && providerAdvice?.replaySafety !== 'unsafe';
         providerAdvice = withTimeoutReplayAuthority(
           providerAdvice,
           attemptScope.timedOut(),
@@ -1444,7 +1453,7 @@ export async function* getStreamedResponseWithRetry(
               emittedVisibleEvent,
               emittedRawModelEvent,
               providerAdvice,
-              allowUnsafeStreamReplayApproval: attemptScope.timedOut(),
+              allowUnsafeStreamReplayApproval,
             }),
             request.signal,
             timeoutMs,
@@ -1465,6 +1474,9 @@ export async function* getStreamedResponseWithRetry(
 
         try {
           await waitForRetryDelay(request.signal, decision.delayMs ?? 0);
+          if (handlers.canRetry?.() === false) {
+            throw error;
+          }
         } catch (retryDelayError) {
           markTimedOutFailure();
           markPossiblyAcceptedFailure();

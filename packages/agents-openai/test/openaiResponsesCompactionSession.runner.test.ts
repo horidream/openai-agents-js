@@ -1,13 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
+import OpenAI from 'openai';
 import { z } from 'zod';
 import {
   Agent,
+  InputGuardrailTripwireTriggered,
   MemorySession,
   Runner,
   RunContext,
   RunState,
   UserError,
+  applyPatchTool,
+  computerTool,
   hostedMcpTool,
+  shellTool,
   tool,
   type AgentInputItem,
   type NonStreamRunOptions,
@@ -17,7 +22,7 @@ import {
   assistantMessage,
   functionCall,
 } from '@openai/agents-core/testing';
-import { OpenAIResponsesCompactionSession } from '../src';
+import { OpenAIResponsesCompactionSession, OpenAIResponsesModel } from '../src';
 
 function deferred() {
   let resolve!: () => void;
@@ -344,6 +349,438 @@ describe('Runner compaction ownership', () => {
   );
 });
 
+describe('Standalone compaction replay', () => {
+  const texts = ['Check inventory for SKU-204.', 'Confirm the lookup.'];
+  const retained = texts.map(
+    (text) =>
+      ({
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text }],
+      }) satisfies AgentInputItem,
+  );
+  const marker = {
+    type: 'compaction',
+    id: 'cmp_inventory',
+    encrypted_content: 'synthetic-marker',
+  } as const;
+  const compacted = [...retained, marker];
+
+  async function setupReplay(
+    Session = OpenAIResponsesCompactionSession,
+    underlyingSession = new MemorySession({ initialItems: texts.map(user) }),
+  ) {
+    const session = new Session({
+      underlyingSession,
+      client: {
+        responses: { compact: async () => ({ output: compacted }) },
+      } as any,
+      compactionMode: 'input',
+      replayRetainedUserMessages: true,
+      shouldTriggerCompaction: () => false,
+    });
+    await session.runCompaction({ force: true });
+    const model = new ScriptedModel([
+      [assistantMessage('done')],
+      [assistantMessage('done')],
+    ]);
+    const agent = new Agent({ name: 'Inventory', model });
+    const runner = new Runner({ tracingDisabled: true });
+    return { session, model, agent, runner };
+  }
+
+  it.each([
+    { replay: undefined, stream: false },
+    { replay: true, stream: false },
+    { replay: true, stream: true },
+  ])(
+    'replays retained users only to the model and guardrail when enabled (replay=$replay, stream=$stream)',
+    async ({ replay, stream }) => {
+      const requests: OpenAI.Responses.ResponseCreateParams[] = [];
+      // Use the client's fetch boundary to check the serialized Responses input.
+      const client = new OpenAI({
+        apiKey: 'test-key',
+        fetch: async (url, init) => {
+          if (new URL(String(url)).pathname.endsWith('/responses/compact')) {
+            return Response.json({
+              object: 'response.compaction',
+              output: compacted,
+            });
+          }
+          const body = JSON.parse(init!.body as string);
+          requests.push(body);
+          const response = {
+            id: `resp_${requests.length}`,
+            object: 'response',
+            status: 'completed',
+            output: [
+              {
+                type: 'message',
+                role: 'assistant',
+                id: `msg_${requests.length}`,
+                status: 'completed',
+                content: [
+                  { type: 'output_text', text: 'Done.', annotations: [] },
+                ],
+              },
+            ],
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          };
+          if (!body.stream) return Response.json(response);
+          const event = {
+            type: 'response.completed',
+            sequence_number: 0,
+            response,
+          };
+          return new Response(
+            `event: response.completed\ndata: ${JSON.stringify(event)}\n\n`,
+            {
+              headers: { 'content-type': 'text/event-stream' },
+            },
+          );
+        },
+      });
+      const session = new OpenAIResponsesCompactionSession({
+        client,
+        underlyingSession: new MemorySession(),
+        compactionMode: 'input',
+        shouldTriggerCompaction: () => requests.length === 1,
+        ...(replay === undefined ? {} : { replayRetainedUserMessages: replay }),
+      });
+      const guardrailInputs: unknown[] = [];
+      const guardrailModel = new ScriptedModel([
+        [assistantMessage('ok')],
+        [assistantMessage('ok')],
+      ]);
+      const guardrailAgent = new Agent({
+        name: 'Check',
+        model: guardrailModel,
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const agent = new Agent({
+        name: 'Inventory',
+        model: new OpenAIResponsesModel(client, 'gpt-5'),
+        inputGuardrails: [
+          {
+            name: 'Record input',
+            runInParallel: stream,
+            execute: async ({ input, context }) => {
+              guardrailInputs.push(input);
+              if (stream) {
+                const check = await runner.run(guardrailAgent, input, {
+                  context,
+                  stream: true,
+                });
+                await check.completed;
+              } else {
+                await runner.run(guardrailAgent, input, { context });
+              }
+              return { tripwireTriggered: false, outputInfo: null };
+            },
+          },
+        ],
+      });
+      await runner.run(agent, texts.map(user), { session });
+      expect(await session.getItems()).toEqual(compacted);
+
+      const question = 'Continue with the lookup.';
+      const result = stream
+        ? await runner.run(agent, question, { session, stream: true })
+        : await runner.run(agent, question, { session });
+      if ('completed' in result) await result.completed;
+      const originalInput = [marker, user(question)];
+      expect(requests[1].input).toEqual([
+        ...(replay
+          ? retained.map(({ role, content }) => ({ role, content }))
+          : []),
+        marker,
+        { role: 'user', content: question },
+      ]);
+      expect(guardrailInputs[1]).toEqual([
+        ...(replay ? retained : []),
+        ...originalInput,
+      ]);
+      expect(guardrailModel.calls[1].request.input).toEqual(guardrailInputs[1]);
+      expect(result.input).toEqual(originalInput);
+      expect(result.state.toJSON().originalInput).toEqual(originalInput);
+      expect(await session.getItems()).toEqual([
+        ...compacted,
+        user(question),
+        expect.objectContaining({ role: 'assistant', id: 'msg_2' }),
+      ]);
+    },
+  );
+
+  it('lets a blocking agent check retained users without enabling replay outside the guardrail', async () => {
+    const { session, model, runner } = await setupReplay();
+    const checkModel = new ScriptedModel([
+      {
+        type: 'responder',
+        respond: ({ request }) => [
+          assistantMessage(
+            JSON.stringify(request.input).includes(texts[0]) ? 'stop' : 'ok',
+          ),
+        ],
+      },
+      [assistantMessage('ok')],
+    ]);
+    const check = new Agent({ name: 'Check inventory', model: checkModel });
+    let savedInput: string | AgentInputItem[] = [];
+    const agent = new Agent({
+      name: 'Inventory',
+      model,
+      inputGuardrails: [
+        {
+          name: 'Review lookup',
+          runInParallel: false,
+          execute: async ({ input, context }) => {
+            savedInput = input;
+            const result = await runner.run(check, input, { context });
+            return {
+              tripwireTriggered: result.finalOutput === 'stop',
+              outputInfo: null,
+            };
+          },
+        },
+      ],
+    });
+    await expect(
+      runner.run(agent, 'Continue', { session }),
+    ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
+    expect(model.calls).toHaveLength(0);
+    expect(await session.getItems()).toEqual(compacted);
+    await runner.run(check, savedInput);
+    expect(checkModel.calls[1].request.input).toEqual([
+      marker,
+      user('Continue'),
+    ]);
+  });
+
+  async function setupAutomaticReplay(
+    maxRollbackItems: number | undefined,
+    underlyingSession = new MemorySession(),
+  ) {
+    const compact = vi.fn().mockResolvedValue({ output: compacted });
+    const session = new OpenAIResponsesCompactionSession({
+      underlyingSession,
+      client: { responses: { compact } } as any,
+      compactionMode: 'input',
+      replayRetainedUserMessages: true,
+      maxRollbackItems,
+      shouldTriggerCompaction: () => true,
+    });
+    const reply = assistantMessage('done');
+    const model = new ScriptedModel([[assistantMessage('first')], [reply]]);
+    const agent = new Agent({ name: 'Inventory', model });
+    const runner = new Runner({ tracingDisabled: true });
+    await runner.run(agent, texts.map(user), { session });
+    expect(await session.getItems()).toEqual(compacted);
+    return { session, compact, model, reply, agent, runner };
+  }
+
+  it.each([false, true])(
+    'returns the saved answer when retained replay exceeds the rollback budget (stream=%s)',
+    async (stream) => {
+      const { session, compact, model, reply, agent, runner } =
+        await setupAutomaticReplay(4);
+      const result = await startRun(runner, agent, stream, { session });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      expect(model.calls.map((call) => call.request.input)).toEqual([
+        texts.map(user),
+        [...compacted, user('hello')],
+      ]);
+      await expect(session.runCompaction({ force: true })).rejects.toThrow(
+        'exceeds maxRollbackItems',
+      );
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(await session.getItems()).toEqual([
+        ...compacted,
+        user('hello'),
+        reply,
+      ]);
+    },
+  );
+
+  it.each([5, undefined])(
+    'compacts replayed history at the rollback limit or without one (budget=%s)',
+    async (budget) => {
+      const { session, compact, agent, runner } =
+        await setupAutomaticReplay(budget);
+      const result = await runner.run(agent, 'hello', { session });
+      expect(result.finalOutput).toBe('done');
+      expect(compact).toHaveBeenCalledTimes(2);
+      expect(await session.getItems()).toEqual(compacted);
+    },
+  );
+
+  class ExpiringSession extends MemorySession {
+    expired = 0;
+    override async getItems(limit?: number) {
+      const items = (await super.getItems()).slice(this.expired);
+      return limit === undefined
+        ? items
+        : items.slice(Math.max(0, items.length - limit));
+    }
+  }
+
+  it('reloads surviving history for manual compaction after an over-budget replay skip', async () => {
+    const store = new ExpiringSession();
+    const { session, compact, agent, runner } = await setupAutomaticReplay(
+      4,
+      store,
+    );
+    const result = await runner.run(agent, 'hello', { session });
+    expect(result.finalOutput).toBe('done');
+    expect(compact).toHaveBeenCalledTimes(1);
+
+    store.expired = retained.length;
+    await session.runCompaction({ force: true });
+    expect(compact.mock.calls[1][0].input).toMatchObject([
+      marker,
+      { role: 'user', content: 'hello' },
+      {
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'done' }],
+      },
+    ]);
+  });
+
+  it('keeps the budget error when retained users expired before the run', async () => {
+    const store = new ExpiringSession();
+    const { session, compact, model, reply, agent, runner } =
+      await setupAutomaticReplay(3, store);
+    store.expired = retained.length;
+    const input = [user('next'), user('continue')];
+    await expect(runner.run(agent, input, { session })).rejects.toThrow(
+      'exceeds maxRollbackItems',
+    );
+    expect(model.calls[1].request.input).toEqual([marker, ...input]);
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(await session.getItems()).toEqual([marker, ...input, reply]);
+  });
+
+  it('keeps the session callback authoritative over marker-first history', async () => {
+    const { session, model, agent, runner } = await setupReplay();
+    await runner.run(agent, 'next', {
+      session,
+      sessionInputCallback: (history, input) => {
+        expect(history).toEqual([marker]);
+        return input;
+      },
+    });
+    expect(model.calls[0].request.input).toEqual([user('next')]);
+  });
+
+  it('keeps the model filter authoritative over marker-first input', async () => {
+    const { session, model, agent, runner } = await setupReplay();
+    await runner.run(agent, 'next', {
+      session,
+      callModelInputFilter: ({ modelData }) => {
+        expect(modelData.input).toEqual([marker, user('next')]);
+        return { ...modelData, input: modelData.input.slice(1) };
+      },
+    });
+    expect(model.calls[0].request.input).toEqual([user('next')]);
+  });
+
+  it.each(['remove', 'replace'])(
+    'honors an overridden history read that changes the prefix (%s)',
+    async (edit) => {
+      class EditedSession extends OpenAIResponsesCompactionSession {
+        override async getItemsWithCompactionOwnership() {
+          const read = await super.getItemsWithCompactionOwnership();
+          if (edit === 'remove') read.items.shift();
+          else read.items[0] = user('replacement');
+          read.items[read.items.length - 1] = user('selected suffix');
+          return read;
+        }
+      }
+      const { session, model, agent, runner } =
+        await setupReplay(EditedSession);
+      await session.addItems([user('stored suffix')]);
+      await runner.run(agent, 'next', { session });
+      expect(model.calls[0].request.input).toEqual([
+        marker,
+        user('selected suffix'),
+        user('next'),
+      ]);
+    },
+  );
+
+  it.each(['replacement', 'append', 'inline'])(
+    'captures %s before the backing store consumes the batch',
+    async (mode) => {
+      class ConsumingStore extends MemorySession {
+        consume = mode === 'replacement';
+        override async addItems(items: AgentInputItem[]) {
+          await super.addItems(this.consume ? items.splice(0) : items);
+        }
+        override async getItems(limit?: number) {
+          return super.getItems(limit ?? (mode === 'inline' ? 3 : undefined));
+        }
+      }
+      const store = new ConsumingStore({ initialItems: texts.map(user) });
+      const { session, model, agent, runner } = await setupReplay(
+        OpenAIResponsesCompactionSession,
+        store,
+      );
+      store.consume = true;
+      if (mode === 'inline') await session.addItems([...compacted]);
+      if (mode === 'append') await session.addItems([user('suffix')]);
+      await runner.run(agent, 'next', { session });
+      expect(model.calls[0].request.input).toEqual([
+        ...(mode === 'inline' ? [marker] : compacted),
+        ...(mode === 'append' ? [user('suffix')] : []),
+        user('next'),
+      ]);
+    },
+  );
+
+  it('retires the retained window after popping and re-adding the same marker', async () => {
+    const { session, model, agent, runner } = await setupReplay();
+    const popped = await session.popItem();
+    await session.addItems([popped!]);
+    await runner.run(agent, 'next', { session });
+    expect(model.calls[0].request.input).toEqual([marker, user('next')]);
+  });
+
+  it('keeps overlapping selections separate when they share retained rows', async () => {
+    const started = deferred();
+    const proceed = deferred();
+    let shared: AgentInputItem[] | undefined;
+    class OverlappingSession extends OpenAIResponsesCompactionSession {
+      override async getItemsWithCompactionOwnership() {
+        const read = await super.getItemsWithCompactionOwnership();
+        if (!shared) {
+          shared = read.items.slice();
+          read.items.shift();
+          started.resolve();
+          await proceed.promise;
+        } else {
+          read.items = shared.slice();
+        }
+        return read;
+      }
+    }
+    const { session, model, agent, runner } =
+      await setupReplay(OverlappingSession);
+    const first = runner.run(agent, 'first', { session });
+    await started.promise;
+    try {
+      await runner.run(agent, 'second', { session });
+    } finally {
+      proceed.resolve();
+    }
+    await first;
+    expect(model.calls[0].request.input).toEqual([
+      ...compacted,
+      user('second'),
+    ]);
+    expect(model.calls[1].request.input).toEqual([marker, user('first')]);
+  });
+});
+
 describe('Runner compaction model visibility', () => {
   it('retains a function call until a later exchange covers its result', async () => {
     const { session, runner, compact, compacted } = setup();
@@ -388,6 +825,639 @@ describe('Runner compaction model visibility', () => {
     );
     expect(await session.getItems()).toEqual([compacted]);
   });
+
+  const approvalShell = () =>
+    shellTool({
+      needsApproval: true,
+      shell: {
+        run: async () => ({
+          output: [
+            {
+              stdout: 'ok',
+              stderr: '',
+              outcome: { type: 'exit', exitCode: 0 },
+            },
+          ],
+        }),
+      },
+    });
+
+  const localApprovalCases = [
+    {
+      approvalTool: approvalShell(),
+      call: {
+        type: 'shell_call',
+        callId: 'call-1',
+        status: 'in_progress',
+        action: { commands: ['ls'] },
+      },
+      outputType: 'shell_call_output',
+    },
+    {
+      approvalTool: applyPatchTool({
+        needsApproval: true,
+        editor: {
+          createFile: async () => ({ status: 'completed' }),
+          updateFile: async () => ({ status: 'completed' }),
+          deleteFile: async () => ({ status: 'completed' }),
+        },
+      }),
+      call: {
+        type: 'apply_patch_call',
+        callId: 'call-1',
+        status: 'completed',
+        operation: { type: 'update_file', path: 'README.md', diff: '+b\n' },
+      },
+      outputType: 'apply_patch_call_output',
+    },
+    {
+      approvalTool: computerTool({
+        needsApproval: true,
+        computer: {
+          environment: 'mac',
+          dimensions: [1, 1],
+          screenshot: async () => 'img',
+          click: async () => {},
+          doubleClick: async () => {},
+          drag: async () => {},
+          keypress: async () => {},
+          move: async () => {},
+          scroll: async () => {},
+          type: async () => {},
+          wait: async () => {},
+        },
+      }),
+      call: {
+        type: 'computer_call',
+        callId: 'call-1',
+        status: 'completed',
+        action: { type: 'screenshot' },
+      },
+      outputType: 'computer_call_output',
+    },
+  ] as const;
+  it.each(localApprovalCases)(
+    'retains an approval-paused $call.type until a later exchange covers its output',
+    async ({ approvalTool, call, outputType }) => {
+      const { session, runner, compact, compacted } = setup();
+      const agent = new Agent({
+        name: 'approval',
+        model: new ScriptedModel([
+          [call as AgentInputItem],
+          [assistantMessage('resolved')],
+          [assistantMessage('done')],
+        ]),
+        tools: [approvalTool],
+        modelSettings: { store: false },
+      });
+      const paused = await runner.run(agent, 'hello', { session });
+      expect(paused.interruptions).toHaveLength(1);
+      expect(compact).not.toHaveBeenCalled();
+      expect(await session.getItems()).toEqual([
+        user('hello'),
+        expect.objectContaining({ type: call.type, callId: 'call-1' }),
+      ]);
+      paused.state.approve(paused.interruptions[0]);
+      const restored = await RunState.fromString(
+        agent,
+        paused.state.toString(),
+      );
+      await runner.run(agent, restored, { session });
+      await runner.run(agent, 'again', { session });
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(compact.mock.calls[0][0].input).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: call.type, call_id: 'call-1' }),
+          expect.objectContaining({ type: outputType, call_id: 'call-1' }),
+        ]),
+      );
+      expect(await session.getItems()).toEqual([compacted]);
+    },
+  );
+
+  const marker = {
+    type: 'compaction' as const,
+    id: 'cmp_1',
+    encrypted_content: 'synthetic',
+  };
+  const shellCall = (callId: string) => ({
+    type: 'shell_call' as const,
+    callId,
+    status: 'in_progress' as const,
+    action: { commands: ['ls'] },
+  });
+  const localShell = (...items: AgentInputItem[]) =>
+    new Agent({
+      name: 'local',
+      model: new ScriptedModel([items, [assistantMessage('done')]]),
+      tools: [approvalShell()],
+      modelSettings: { store: false },
+    });
+  const otherAgent = () =>
+    new Agent({
+      name: 'other',
+      model: new ScriptedModel([[assistantMessage('later')]]),
+      modelSettings: { store: false },
+    });
+
+  it('keeps a paused shell call after rolling back a failed history replacement', async () => {
+    class FailReplacement extends MemorySession {
+      override async addItems(items: AgentInputItem[]) {
+        if (items[0]?.type === 'compaction')
+          throw new Error('replacement failed');
+        return super.addItems(items);
+      }
+    }
+    const { session, runner, compact } = setup(new FailReplacement());
+    const paused = await runner.run(localShell(shellCall('call-1')), 'hello', {
+      session,
+    });
+    expect(paused.interruptions).toHaveLength(1);
+    const before = await session.getItems();
+    const replace = new Agent({
+      name: 'replace',
+      model: new ScriptedModel([[marker, assistantMessage('new')]]),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(runner.run(replace, 'replace', { session })).rejects.toThrow(
+        'replacement failed',
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('Restored session history'),
+        expect.anything(),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await session.getItems()).toEqual(before);
+    await runner.run(otherAgent(), 'another turn', { session });
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'remembers outstanding approvals after resuming on a new wrapper (partial approval=%s)',
+    async (approveFirst) => {
+      const store = new MemorySession();
+      const first = setup(store);
+      const local = localShell(shellCall('a'), shellCall('b'));
+      const paused = await first.runner.run(local, 'hello', {
+        session: first.session,
+      });
+      const state = await RunState.fromString(local, paused.state.toString());
+      if (approveFirst) state.approve(state.getInterruptions()[0]);
+      const { session, runner, compact } = setup(store);
+      const resumed = await runner.run(local, state, { session });
+      expect(resumed.interruptions).toHaveLength(approveFirst ? 1 : 2);
+      await runner.run(otherAgent(), 'another turn', { session });
+      expect(compact).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['clear', 'compact'] as const)(
+    'permits a hosted shell to reuse a past local call ID after %s',
+    async (mode) => {
+      const { session, runner, compact } = setup();
+      const local = localShell(shellCall('call-1'));
+      const paused = await runner.run(local, 'hello', { session });
+      expect(paused.interruptions).toHaveLength(1);
+      if (mode === 'clear') await session.clearSession();
+      else {
+        paused.state.approve(paused.interruptions[0]);
+        await runner.run(local, paused.state, { session });
+        expect(compact).toHaveBeenCalledTimes(1);
+      }
+      const hosted = new Agent({
+        name: 'hosted',
+        model: new ScriptedModel([
+          [shellCall('call-1')],
+          [assistantMessage('done')],
+        ]),
+        tools: [shellTool({ environment: { type: 'container_auto' } })],
+        modelSettings: { store: false },
+      });
+      await runner.run(hosted, 'again', { session });
+      expect(compact).toHaveBeenCalledTimes(mode === 'clear' ? 1 : 2);
+    },
+  );
+
+  class RollingSession extends MemorySession {
+    constructor(
+      private capacity: number,
+      private window?: number,
+    ) {
+      super();
+    }
+    override async getItems(limit?: number) {
+      return super.getItems(limit ?? this.window);
+    }
+    override async addItems(items: AgentInputItem[]) {
+      const kept = [...(await super.getItems()), ...items].slice(
+        -this.capacity,
+      );
+      await super.clearSession();
+      return super.addItems(kept);
+    }
+  }
+
+  it.each([false, true])(
+    'keeps the approval pair when a guardrail defers the first session write (stream=%s)',
+    async (stream) => {
+      const { session, runner, compact, decision } = setup(
+        new RollingSession(4),
+      );
+      decision.mockReturnValue(false);
+      const local = new Agent({
+        name: 'guarded',
+        model: new ScriptedModel([
+          [shellCall('call-1')],
+          [assistantMessage('done')],
+        ]),
+        modelSettings: { store: false },
+        tools: [approvalShell()],
+        toolUseBehavior: 'stop_on_first_tool',
+        outputGuardrails: [
+          {
+            name: 'accept',
+            execute: async () => ({ tripwireTriggered: false, outputInfo: {} }),
+          },
+        ],
+      });
+      const paused = stream
+        ? await runner.run(local, 'hello', { session, stream: true })
+        : await runner.run(local, 'hello', { session });
+      if ('completed' in paused) await paused.completed;
+      expect(paused.interruptions).toHaveLength(1);
+      expect(
+        (await session.getItems()).some((item) => item.type === 'shell_call'),
+      ).toBe(false);
+      paused.state.approve(paused.interruptions[0]);
+      const resumed = stream
+        ? await runner.run(local, paused.state, { session, stream: true })
+        : await runner.run(local, paused.state, { session });
+      if ('completed' in resumed) await resumed.completed;
+      expect(
+        (await session.getItems()).slice(-3).map((item) => item.type),
+      ).toEqual(['shell_call', 'shell_call_output', 'message']);
+      decision.mockReturnValue(true);
+      await runner.run(otherAgent(), 'next', { session });
+      expect(compact).not.toHaveBeenCalled();
+      expect((await session.getItems())[0]).toMatchObject({
+        type: 'shell_call_output',
+      });
+    },
+  );
+
+  it.each([true, false])(
+    'keeps the shell result paired when a default read window hides the paused call (approve=%s)',
+    async (approve) => {
+      const store = new RollingSession(4, 3);
+      const first = setup(store);
+      const local = localShell(shellCall('call-1'));
+      const paused = await first.runner.run(local, 'hello', {
+        session: first.session,
+      });
+      const filler = ['x', 'y', 'z'].map((text) => assistantMessage(text));
+      await first.session.addItems(filler);
+      expect(await store.getItems()).toEqual(filler);
+      expect((await store.getItems(4))[0].type).toBe('shell_call');
+      const state = await RunState.fromString(local, paused.state.toString());
+      if (approve) state.approve(state.getInterruptions()[0]);
+      else state.reject(state.getInterruptions()[0]);
+      const { session, runner, compact } = setup(store);
+      await runner.run(local, state, { session });
+      await runner.run(otherAgent(), 'again', { session });
+      expect((await store.getItems(4))[0].type).toBe('shell_call_output');
+      expect(compact).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(localApprovalCases)(
+    'does not pair separate $call.type approvals that reuse a call ID after eviction',
+    async ({ call, approvalTool, outputType }) => {
+      const store = new RollingSession(7);
+      const first = setup(store);
+      const local = (name: string) =>
+        new Agent({
+          name,
+          model: new ScriptedModel([
+            [call as AgentInputItem],
+            [assistantMessage('done')],
+          ]),
+          tools: [approvalTool],
+          modelSettings: { store: false },
+        });
+      const a = local('a'),
+        b = local('b');
+      const pauseA = await first.runner.run(a, 'a', { session: first.session });
+      await store.addItems([assistantMessage('x'), assistantMessage('y')]);
+      const pauseB = await first.runner.run(b, 'b', { session: first.session });
+      expect(pauseB.interruptions).toHaveLength(1);
+      const restored = await RunState.fromString(a, pauseA.state.toString());
+      restored.approve(restored.getInterruptions()[0]);
+      const { session, runner, compact } = setup(store);
+      await runner.run(a, restored, { session });
+      await store.addItems([assistantMessage('pad')]);
+      await runner.run(otherAgent(), 'again', { session });
+      const remaining = await store.getItems();
+      expect(remaining.filter((item) => item.type === call.type)).toHaveLength(
+        1,
+      );
+      const storedOutputType =
+        call.type === 'computer_call' ? 'computer_call_result' : outputType;
+      expect(
+        remaining.filter((item) => item.type === storedOutputType),
+      ).toHaveLength(1);
+      expect(compact).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(localApprovalCases)(
+    'omits local $call.type storage metadata from explicit manual compaction',
+    async ({ call, approvalTool }) => {
+      const { session, runner, compact } = setup();
+      const local = new Agent({
+        name: 'local',
+        model: new ScriptedModel([[call as AgentInputItem]]),
+        tools: [approvalTool],
+        modelSettings: { store: false },
+      });
+      const paused = await runner.run(local, 'hello', { session });
+      expect(paused.interruptions).toHaveLength(1);
+      await session.runCompaction({ force: true, compactionMode: 'input' });
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(compact.mock.calls[0][0])).not.toMatch(
+        /openai.?agents.?compaction.?approval/i,
+      );
+    },
+  );
+
+  it.each([true, false])(
+    'keeps an unmarked pause and its result eligible across an upgrade (approve=%s)',
+    async (approve) => {
+      // A plain Session writes the same unmarked shell pair as an earlier SDK.
+      const store = new MemorySession();
+      const { session, runner, compact } = setup(store);
+      const local = localShell(shellCall('old'));
+      const paused = await runner.run(local, 'old', { session: store });
+      const state = await RunState.fromString(local, paused.state.toString());
+      if (approve) state.approve(state.getInterruptions()[0]);
+      else state.reject(state.getInterruptions()[0]);
+      await runner.run(local, state, { session });
+      await runner.run(otherAgent(), 'covered', { session });
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(compact.mock.calls[0][0].input).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: 'shell_call', call_id: 'old' }),
+          expect.objectContaining({
+            type: 'shell_call_output',
+            call_id: 'old',
+          }),
+        ]),
+      );
+    },
+  );
+
+  const hostedOutput = {
+    type: 'shell_call_output' as const,
+    callId: 'call-1',
+    output: [
+      {
+        stdout: 'hosted',
+        stderr: '',
+        outcome: { type: 'exit' as const, exitCode: 0 },
+      },
+    ],
+  };
+
+  it('does not let a hosted result answer a different local call with the same ID', async () => {
+    const { session, runner, compact } = setup();
+    const paused = await runner.run(localShell(shellCall('call-1')), 'pause', {
+      session,
+    });
+    expect(paused.interruptions).toHaveLength(1);
+    const hosted = new Agent({
+      name: 'hosted',
+      model: new ScriptedModel([
+        [
+          {
+            ...shellCall('call-1'),
+            status: 'completed',
+            action: { commands: ['pwd'] },
+          },
+          hostedOutput,
+          assistantMessage('done'),
+        ],
+        [assistantMessage('done')],
+      ]),
+      tools: [shellTool({ environment: { type: 'container_auto' } })],
+      modelSettings: { store: false },
+    });
+    await runner.run(hosted, 'unrelated', { session });
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it('allows standalone provider shell output even when the agent has a local shell', async () => {
+    const { session, runner, compact } = setup();
+    await runner.run(
+      localShell(hostedOutput, assistantMessage('done')),
+      'hello',
+      { session },
+    );
+    expect(compact).toHaveBeenCalledTimes(1);
+  });
+
+  class FailFirstShellResult extends MemorySession {
+    fail = true;
+    constructor(private readonly commitFirst: boolean) {
+      super();
+    }
+    override async addItems(items: AgentInputItem[]) {
+      if (this.fail && items.some((i) => i.type === 'shell_call_output')) {
+        this.fail = false;
+        if (this.commitFirst) await super.addItems(items);
+        throw new Error('append failed');
+      }
+      return super.addItems(items);
+    }
+  }
+
+  it('rejects an append retry when the saved call was replaced by another identical pause', async () => {
+    const { session, runner, compact } = setup(new FailFirstShellResult(false));
+    const a = localShell(shellCall('same'));
+    const pauseA = await runner.run(a, 'same input', { session });
+    pauseA.state.approve(pauseA.interruptions[0]);
+    await expect(runner.run(a, pauseA.state, { session })).rejects.toThrow(
+      'append failed',
+    );
+    const retryA = await RunState.fromString(a, pauseA.state.toString());
+
+    await session.clearSession();
+    const b = localShell(shellCall('same'));
+    const pauseB = await runner.run(b, 'same input', { session });
+    expect(pauseB.interruptions).toHaveLength(1);
+    const before = await session.getItems();
+    await expect(runner.run(a, retryA, { session })).rejects.toThrow(
+      'Session history changed while a resumed write was unacknowledged',
+    );
+    expect(await session.getItems()).toEqual(before);
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it('rejects an append retry when another pause wrote an otherwise identical result', async () => {
+    const { session, runner, compact } = setup(new FailFirstShellResult(false));
+    const a = localShell(shellCall('same'));
+    const b = localShell(shellCall('same'), shellCall('other'));
+    const pauseA = await runner.run(a, 'a', { session });
+    const pauseB = await runner.run(b, 'b', { session });
+    pauseA.state.approve(pauseA.interruptions[0]);
+    await expect(runner.run(a, pauseA.state, { session })).rejects.toThrow(
+      'append failed',
+    );
+    const retryA = await RunState.fromString(a, pauseA.state.toString());
+
+    pauseB.state.approve(pauseB.interruptions[0]);
+    const partialB = await runner.run(b, pauseB.state, { session });
+    expect(partialB.interruptions).toHaveLength(1);
+    const before = await session.getItems();
+    expect(
+      before.filter((item) => item.type === 'shell_call_output'),
+    ).toHaveLength(1);
+    await expect(runner.run(a, retryA, { session })).rejects.toThrow(
+      'Session history changed while a resumed write was unacknowledged',
+    );
+    expect(await session.getItems()).toEqual(before);
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'preserves a resumed shell result across serialized append retry (committed=%s)',
+    async (committed) => {
+      const store = new FailFirstShellResult(committed);
+      const { session, runner } = setup(store);
+      const local = localShell(shellCall('call-1'));
+      const paused = await runner.run(local, 'pause', { session });
+      paused.state.approve(paused.interruptions[0]);
+      await expect(
+        runner.run(local, paused.state, { session }),
+      ).rejects.toThrow('append failed');
+      const state = await RunState.fromString(local, paused.state.toString());
+      const next = setup(store);
+      await next.runner.run(local, state, { session: next.session });
+      await next.runner.run(otherAgent(), 'later', { session: next.session });
+      expect(next.compact).toHaveBeenCalled();
+      const request = next.compact.mock.calls[0][0];
+      expect(
+        request.input.filter((i: any) => i.type === 'shell_call_output'),
+      ).toHaveLength(1);
+      expect(JSON.stringify(request)).not.toContain(
+        '__openaiAgentsCompactionApproval',
+      );
+    },
+  );
+
+  it.each([undefined, {}, { environment: { type: 'local' }, extra: 'keep' }])(
+    'replays the original shell data to models and manual compaction (providerData=%j)',
+    async (providerData) => {
+      const store = new MemorySession();
+      const first = setup(store);
+      const call = {
+        ...shellCall('call-1'),
+        ...(providerData ? { providerData } : {}),
+      };
+      const paused = await first.runner.run(
+        localShell(...(providerData ? [marker] : []), call),
+        'hello',
+        {
+          session: first.session,
+          stream: true,
+        },
+      );
+      await paused.completed;
+      expect(paused.interruptions).toHaveLength(1);
+      const { session, runner, compact } = setup(store);
+      const model = new ScriptedModel([[assistantMessage('later')]]);
+      const request = vi.spyOn(model, 'getResponse');
+      let callbackCall: AgentInputItem | undefined;
+      await runner.run(
+        new Agent({ name: 'other', model, modelSettings: { store: false } }),
+        'later',
+        {
+          session,
+          sessionInputCallback: (history, input) => {
+            callbackCall = history.find((i) => i.type === 'shell_call');
+            return [...history, ...input];
+          },
+        },
+      );
+      expect(compact).not.toHaveBeenCalled();
+      const input = request.mock.calls[0][0].input as AgentInputItem[];
+      expect(callbackCall).toStrictEqual(call);
+      expect(input.find((i) => i.type === 'shell_call')).toStrictEqual(call);
+      await session.runCompaction({ force: true, compactionMode: 'input' });
+      expect(compact).toHaveBeenCalledTimes(1);
+      expect(
+        compact.mock.calls[0][0].input.find(
+          (i: any) => i.type === 'shell_call',
+        ),
+      ).toEqual({
+        type: 'shell_call',
+        call_id: 'call-1',
+        status: 'in_progress',
+        action: { commands: ['ls'], timeout_ms: null, max_output_length: null },
+        ...(providerData && 'environment' in providerData
+          ? { environment: providerData.environment }
+          : {}),
+      });
+    },
+  );
+
+  it.each([
+    undefined,
+    { environment: { type: 'container_reference', container_id: 'c' } },
+  ])(
+    'keeps compacting history with hosted shell calls (providerData=%j)',
+    async (providerData) => {
+      const { session, runner, compact } = setup();
+      const agent = new Agent({
+        name: 'hosted',
+        model: new ScriptedModel([
+          [
+            {
+              type: 'shell_call',
+              callId: 'call-0',
+              status: 'completed',
+              action: { commands: ['pwd'] },
+              ...(providerData ? { providerData } : {}),
+            },
+            {
+              type: 'shell_call_output',
+              callId: 'call-0',
+              output: [
+                {
+                  stdout: '/',
+                  stderr: '',
+                  outcome: { type: 'exit', exitCode: 0 },
+                },
+              ],
+            },
+            {
+              type: 'shell_call',
+              callId: 'call-1',
+              status: 'in_progress',
+              action: { commands: ['ls'] },
+              ...(providerData ? { providerData } : {}),
+            },
+          ],
+          [assistantMessage('done')],
+        ]),
+        tools: [shellTool({ environment: { type: 'container_auto' } })],
+        modelSettings: { store: false },
+      });
+      await runner.run(agent, 'hello', { session });
+      expect(compact).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('retains a streamed hosted MCP request until the rejection is covered', async () => {
     const { session, runner, compact } = setup();
@@ -857,6 +1927,57 @@ describe('Runner compaction rollback budget', () => {
         reply,
         user('external'),
       ]);
+    },
+  );
+
+  it.each([
+    ['clear', false],
+    ['clear', true],
+    ['append', false],
+    ['append', true],
+  ] as const)(
+    'records compaction usage once after a failed replacement %s (stream=%s)',
+    async (operation, stream) => {
+      const failure = new Error('replacement failed');
+      const underlying = new MemorySession();
+      const { session, runner, compact } = setup(underlying, 'input');
+      const clear = underlying.clearSession.bind(underlying);
+      vi.spyOn(underlying, 'clearSession').mockImplementationOnce(async () => {
+        await clear();
+        if (operation === 'clear') throw failure;
+        vi.spyOn(underlying, 'addItems').mockRejectedValueOnce(failure);
+      });
+      const context = new RunContext();
+      const reply = assistantMessage('done');
+      const agent = new Agent({
+        name: 'failed replacement',
+        model: new ScriptedModel([[reply]]),
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const completion = startRun(runner, agent, stream, {
+          session,
+          context,
+        }).then(async (result) => {
+          if ('completed' in result) await result.completed;
+        });
+        await expect(completion).rejects.toBe(failure);
+      } finally {
+        warn.mockRestore();
+      }
+      expect(compact).toHaveBeenCalledTimes(1);
+      await expect(session.getItems()).resolves.toEqual([user('hello'), reply]);
+      expect(context.usage).toMatchObject({
+        requests: 2,
+        inputTokens: 7,
+        outputTokens: 3,
+        totalTokens: 10,
+      });
+      expect(
+        context.usage.requestUsageEntries?.filter(
+          (entry) => entry.endpoint === 'responses.compact',
+        ),
+      ).toHaveLength(1);
     },
   );
 

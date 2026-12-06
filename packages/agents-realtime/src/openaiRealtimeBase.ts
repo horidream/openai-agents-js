@@ -459,13 +459,33 @@ export abstract class OpenAIRealtimeBase
         ) {
           return;
         }
+        let args: unknown;
+        try {
+          args = JSON.parse(item.arguments || '{}');
+        } catch {
+          const reason = 'Invalid MCP approval arguments.';
+          if (typeof item.id === 'string') {
+            this.sendEvent({
+              type: 'conversation.item.create',
+              previous_item_id: item.id,
+              item: {
+                type: 'mcp_approval_response',
+                approval_request_id: item.id,
+                approve: false,
+                reason,
+              },
+            });
+          }
+          logger.warn(reason);
+          return;
+        }
         const mcpApprovalRequest = realtimeMcpCallApprovalRequestItem.safeParse(
           {
             itemId: item.id,
             type: item.type,
             serverLabel: item.server_label,
             name: item.name,
-            arguments: JSON.parse(item.arguments || '{}'),
+            arguments: args,
             approved: item.approved,
           },
         );
@@ -1096,6 +1116,15 @@ export abstract class OpenAIRealtimeBase
           : `a '${rejectedMcpItem.type}' item (itemId: ${rejectedMcpItem.itemId}) would be added or updated`;
       throw new UserError(
         `MCP items cannot be added or updated via updateHistory(). Found ${detail}. Leave existing MCP items unchanged, or remove them from history entirely, before calling updateHistory().`,
+      );
+    }
+
+    const functionCallUpdate = updates.find(
+      (item) => item.type === 'function_call',
+    );
+    if (functionCallUpdate) {
+      throw new UserError(
+        `updateHistory() cannot replace item ${functionCallUpdate.itemId} with a function_call. Leave the original item unchanged, remove it, or replace it with a message.`,
       );
     }
 

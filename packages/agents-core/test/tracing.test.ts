@@ -884,6 +884,52 @@ describe('BatchTraceProcessor', () => {
     await processor.shutdown();
   });
 
+  it.each(['forceFlush', 'shutdown'] as const)(
+    'honors maxBatchSize during %s, including the trailing batch',
+    async (operation) => {
+      const processor = new BatchTraceProcessor(exporter, {
+        maxBatchSize: 2,
+        scheduleDelay: 10000,
+      });
+      const traces = ['a', 'b', 'c'].map((name) => new Trace({ name }));
+      for (const trace of traces) await processor.onTraceStart(trace);
+      await processor[operation]();
+      if (operation === 'forceFlush') await processor.shutdown();
+      expect(exporter.exported).toEqual([[traces[0], traces[1]], [traces[2]]]);
+    },
+  );
+
+  it('continues the flush after a rejected batch and leaves new items queued', async () => {
+    const errorSpy = vi.spyOn(coreLogger, 'error').mockImplementation(() => {});
+    const [first, second, third, late] = ['a', 'b', 'c', 'late'].map(
+      (name) => new Trace({ name }),
+    );
+    const processor = new BatchTraceProcessor(
+      {
+        async export(items) {
+          await exporter.export(items);
+          if (items[0] === first) await processor.onTraceStart(late);
+          if (items[0] === second) throw new Error('batch rejected');
+        },
+      },
+      { maxBatchSize: 1, scheduleDelay: 10000 },
+    );
+    try {
+      for (const trace of [first, second, third]) {
+        await processor.onTraceStart(trace);
+      }
+      const flush = processor.forceFlush();
+      await processor.forceFlush();
+      expect(exporter.exported).toEqual([[first], [second], [third]]);
+      await flush;
+      await processor.forceFlush();
+      expect(exporter.exported).toEqual([[first], [second], [third], [late]]);
+    } finally {
+      await processor.shutdown();
+      errorSpy.mockRestore();
+    }
+  });
+
   it('drops items when the buffer is full', async () => {
     const errorSpy = vi.spyOn(coreLogger, 'error').mockImplementation(() => {});
     const processor = new BatchTraceProcessor(exporter, {
@@ -1261,6 +1307,39 @@ describe('withTrace & span helpers (integration)', () => {
     // Processor should have been notified
     expect(processor.tracesStarted.length).toBe(1);
     expect(processor.tracesEnded.length).toBe(1);
+  });
+
+  it('ends the Runner trace after a non-streamed model failure', async () => {
+    const error = new Error('model failed');
+    const agent = new Agent({
+      name: 'TestAgent',
+      model: new ScriptedModel([{ type: 'error', error }]),
+    });
+    const runner = new Runner({ tracingDisabled: false });
+    await expect(runner.run(agent, 'hello')).rejects.toThrow('model failed');
+    expect(processor.tracesStarted).toHaveLength(1);
+    expect(processor.tracesEnded).toEqual(processor.tracesStarted);
+    expect(getCurrentTrace()).toBeNull();
+  });
+
+  it('ends a failed inner trace and restores its parent even if the end hook fails', async () => {
+    const error = new Error('body failed');
+    const innerProcessor = new TestProcessor();
+    const inner = new Trace({ name: 'inner' }, innerProcessor);
+    const ended = vi
+      .spyOn(innerProcessor, 'onTraceEnd')
+      .mockRejectedValue(new Error('end failed'));
+    await withTrace('outer', async (outer) => {
+      await expect(
+        withTrace(inner, async () => {
+          throw error;
+        }),
+      ).rejects.toBe(error);
+      expect(ended).toHaveBeenCalledExactlyOnceWith(inner);
+      expect(getCurrentTrace()).toBe(outer);
+      expect(processor.tracesEnded).toHaveLength(0);
+    });
+    expect(processor.tracesEnded).toEqual(processor.tracesStarted);
   });
 
   it('uses a supplied tracing context storage implementation', async () => {
@@ -2040,6 +2119,92 @@ describe('completed trace dispatch helpers', () => {
 // -----------------------------------------------------------------------------------------
 
 describe('TraceProvider disabled behavior', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps disabled tracing diagnostics free of trace and span payloads', async () => {
+    vi.spyOn(coreLogger, 'dontLogModelData', 'get').mockReturnValue(false);
+    vi.spyOn(coreLogger, 'dontLogToolData', 'get').mockReturnValue(false);
+    const debug = vi.spyOn(coreLogger, 'debug').mockImplementation(() => {});
+    const processor = new TestProcessor();
+    const provider = new TraceProvider();
+    provider.setDisabled(true);
+    provider.registerProcessor(processor);
+    const traceOptions = {
+      name: 'synthetic workflow',
+      metadata: { input: 'synthetic trace input' },
+    };
+    const spanOptions = {
+      data: {
+        type: 'function' as const,
+        name: 'synthetic tool',
+        input: 'synthetic tool input',
+        output: 'synthetic tool output',
+      },
+    };
+    const trace = new Trace(traceOptions, processor);
+    const span = new Span(
+      { ...spanOptions, traceId: trace.traceId },
+      processor,
+    );
+
+    const noopTrace = provider.createTrace(traceOptions);
+    const noopSpan = provider.createSpan(spanOptions, noopTrace);
+    await noopTrace.start();
+    noopSpan.start();
+    noopSpan.end();
+    noopSpan.end();
+    await noopTrace.end();
+    await provider.dispatchTrace(trace);
+    await provider.dispatchSpan(span);
+    await provider.dispatchSpanStart(span);
+    await provider.dispatchSpanEnd(span);
+
+    expect(noopTrace).toBeInstanceOf(NoopTrace);
+    expect(noopSpan).toBeInstanceOf(NoopSpan);
+    expect(debug.mock.calls).toEqual([
+      ['Tracing is disabled. Not creating trace.'],
+      ['Tracing is disabled. Not creating span.'],
+      ['Tracing is disabled. Not dispatching trace.'],
+      ['Tracing is disabled. Not dispatching span.'],
+      ['Tracing is disabled. Not dispatching span start.'],
+      ['Tracing is disabled. Not dispatching span end.'],
+    ]);
+    expect(processor.tracesStarted).toEqual([]);
+    expect(processor.tracesEnded).toEqual([]);
+    expect(processor.spansStarted).toEqual([]);
+    expect(processor.spansEnded).toEqual([]);
+  });
+
+  it('keeps per-span disabled diagnostics free of payloads with tracing enabled', () => {
+    vi.spyOn(coreLogger, 'dontLogModelData', 'get').mockReturnValue(false);
+    vi.spyOn(coreLogger, 'dontLogToolData', 'get').mockReturnValue(false);
+    const provider = new TraceProvider();
+    provider.setDisabled(false);
+    const trace = provider.createTrace({ name: 'synthetic workflow' });
+    const debug = vi.spyOn(coreLogger, 'debug').mockImplementation(() => {});
+
+    const span = provider.createSpan(
+      {
+        disabled: true,
+        data: {
+          type: 'custom',
+          name: 'synthetic span',
+          data: { input: 'synthetic input' },
+        },
+      },
+      trace,
+    );
+    span.start();
+    span.end();
+
+    expect(span).toBeInstanceOf(NoopSpan);
+    expect(debug.mock.calls).toEqual([
+      ['Tracing is disabled. Not creating span.'],
+    ]);
+  });
+
   it('returns NoopTrace/NoopSpan when disabled', () => {
     const provider = new TraceProvider();
     provider.setDisabled(true);

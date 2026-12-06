@@ -28,6 +28,7 @@ import {
   hasInspectableFunctionToolArguments,
   getToolInvocationApproval,
   getToolInvocationRejectionMessage,
+  isTracingDisabledByEnvironment,
   logToolActionError,
   validateHandoffToolInvocation,
   validateToolInvocationApproval,
@@ -627,15 +628,15 @@ export class RealtimeSession<
     };
 
     // Realtime expects tracing to be explicitly null to disable it; leaving the previous config
-    // in place would otherwise continue emitting spans.
-    const tracingConfig: RealtimeTracingConfig | null = this.options
-      .tracingDisabled
-      ? null
-      : this.options.workflowName
-        ? {
-            workflow_name: this.options.workflowName,
-          }
-        : 'auto';
+    // in place would otherwise continue emitting spans. The global environment switch applies too.
+    const tracingConfig: RealtimeTracingConfig | null =
+      this.options.tracingDisabled || isTracingDisabledByEnvironment()
+        ? null
+        : this.options.workflowName
+          ? {
+              workflow_name: this.options.workflowName,
+            }
+          : 'auto';
 
     if (tracingConfig !== null && tracingConfig !== 'auto') {
       if (this.options.groupId) {
@@ -781,14 +782,23 @@ export class RealtimeSession<
   }
 
   async updateAgent(newAgent: RealtimeAgent<TBaseContext>) {
+    const generation = this.#connectionGeneration;
+    const isCurrent = () => generation === this.#connectionGeneration;
     const prepared = await this.#prepareAgent(newAgent);
+    if (!isCurrent()) return newAgent;
     this.#currentAgent.emit('agent_handoff', this.#context, newAgent);
+    if (!isCurrent()) return newAgent;
     this.emit('agent_handoff', this.#context, this.#currentAgent, newAgent);
+    if (!isCurrent()) return newAgent;
 
     this.#applyPreparedAgent(prepared);
-    await this.#transport.updateSessionConfig(
-      await this.#getSessionConfig('update'),
+    const config = await this.#getSessionConfig(
+      'update',
+      {},
+      prepared,
+      generation,
     );
+    if (isCurrent()) await this.#transport.updateSessionConfig(config);
 
     return newAgent;
   }
