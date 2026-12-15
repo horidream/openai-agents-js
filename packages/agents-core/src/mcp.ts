@@ -7,6 +7,7 @@ import {
 } from './tool';
 import { UserError } from './errors';
 import { bindMcpTool, getMcpToolBinding } from './toolIdentity';
+import { stableStringify } from './toolInvocation';
 import {
   MCPServerStdio as UnderlyingMCPServerStdio,
   MCPServerStreamableHttp as UnderlyingMCPServerStreamableHttp,
@@ -49,11 +50,15 @@ import {
   MCPTool,
 } from './mcpShared';
 import {
+  APPROVAL_TOOL_DEFINITION,
+  type WithApprovalToolDefinition,
   LISTED_TOOL_KEY,
+  FILTERED_TOOL_DEFINITION,
   PREPARE_TOOLS_LIST,
   snapshotMcpTools,
   type PreparedToolsList,
   type WithListedToolKey,
+  type WithFilteredToolDefinition,
   beginServerToolsCacheListing,
   localToolsCache,
   inheritGeneratedName,
@@ -86,6 +91,133 @@ export type MCPToolErrorFunction = (args: {
   context: RunContext;
   error: Error | unknown;
 }) => Promise<string> | string;
+
+/**
+ * Return true to ask for approval before this call. The callback receives
+ * the configured server, the original tool name and a copy of its annotations.
+ * Only use hints from a trusted server. Prefer an explicit list of allowed reads.
+ */
+export type MCPToolApprovalPolicy =
+  | boolean
+  | ((
+      runContext: RunContext,
+      tool: Pick<MCPTool, 'name' | 'annotations'> & { server: MCPServer },
+    ) => boolean | Promise<boolean>);
+
+/** @internal */
+export function getMcpToolApprovalPolicy(agent?: Agent<any, any>) {
+  const config = agent?.mcpConfig;
+  if (!config) return undefined;
+  // A setting on Object.prototype must not opt every run into the new checkpoint format.
+  // Class getters on the supplied config still count as an explicit policy.
+  let owner: object | null = config;
+  while (
+    owner &&
+    !Object.prototype.hasOwnProperty.call(owner, 'toolNeedsApproval')
+  ) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (owner === Object.prototype) return undefined;
+  const policy = config.toolNeedsApproval;
+  if (
+    policy !== undefined &&
+    typeof policy !== 'boolean' &&
+    typeof policy !== 'function'
+  ) {
+    throw new UserError(
+      'The MCP approval policy (mcpConfig.toolNeedsApproval) must be a boolean or a function.',
+    );
+  }
+  return policy;
+}
+
+// Keep SDK provenance on the invocation function so namespace copies and
+// supported ESM/CJS composition retain the original server and definition.
+const MCP_TOOL_SOURCE = Symbol.for('openai.agents.core.mcpToolSource');
+type McpToolSource = {
+  server: MCPServer;
+  definition: MCPTool;
+  readonly binding: NonNullable<ReturnType<typeof getMcpToolBinding>>;
+};
+
+/** @internal Apply the consuming agent's policy without changing shared tools. */
+export async function applyMcpToolApprovalPolicy<TContext>(
+  candidate: FunctionTool<TContext, any, any>,
+  agent: Agent<any, any>,
+): Promise<FunctionTool<TContext, any, any>> {
+  const source = Object.getOwnPropertyDescriptor(
+    candidate.invoke,
+    MCP_TOOL_SOURCE,
+  )?.value as McpToolSource | undefined;
+  if (!source) return candidate;
+  const policy = getMcpToolApprovalPolicy(agent);
+  if (!policy) return candidate;
+  const binding = getMcpToolBinding(candidate) ?? source.binding;
+  const invoke: typeof candidate.invoke = (context, input, details = {}) => {
+    const approvalDescriptor = {
+      value: source.definition,
+      configurable: true,
+    };
+    // Keep runner details identity for prepared input. Direct callers may freeze
+    // their details; copy those descriptors, including hidden tracing symbols.
+    const invocationDetails = Object.isExtensible(details)
+      ? details
+      : Object.create(Object.getPrototypeOf(details), {
+          ...Object.getOwnPropertyDescriptors(details),
+          [APPROVAL_TOOL_DEFINITION]: approvalDescriptor,
+        });
+    if (invocationDetails === details) {
+      Object.defineProperty(
+        details,
+        APPROVAL_TOOL_DEFINITION,
+        approvalDescriptor,
+      );
+    }
+    return candidate.invoke(context, input, invocationDetails);
+  };
+  Object.defineProperty(invoke, MCP_TOOL_SOURCE, { value: source });
+  const needsApproval: typeof candidate.needsApproval = async (
+    context,
+    input,
+    callId,
+  ) => {
+    const decision =
+      typeof policy === 'function'
+        ? await policy(context, {
+            server: source.server,
+            name: source.definition.name,
+            annotations:
+              source.definition.annotations === undefined
+                ? undefined
+                : structuredClone(source.definition.annotations),
+          })
+        : policy;
+    if (typeof decision !== 'boolean') {
+      throw new UserError(
+        'The MCP tool approval policy must return a boolean.',
+      );
+    }
+    const originalDecision = await candidate.needsApproval(
+      context,
+      input,
+      callId,
+    );
+    return decision || originalDecision;
+  };
+  const descriptors = Object.getOwnPropertyDescriptors(candidate);
+  // Replace method values before defining frozen properties on the copy.
+  const converted = Object.create(Object.getPrototypeOf(candidate), {
+    ...descriptors,
+    invoke: { ...descriptors.invoke, value: invoke },
+    needsApproval: { ...descriptors.needsApproval, value: needsApproval },
+  }) as FunctionTool<TContext, any, any>;
+  return bindMcpTool(converted, {
+    ...binding,
+    approvalDefinitionHash:
+      binding.approvalDefinitionHash ??
+      (await hashMcpToolDefinition(source.definition)),
+  });
+}
 
 export interface MCPCallToolOptions {
   signal?: AbortSignal;
@@ -149,10 +281,6 @@ class MCPToolsLifecycleGuard {
     } finally {
       this.endLifecycleOperation();
     }
-  }
-
-  invalidate(): void {
-    this.generation += 1;
   }
 
   beginListing(): number {
@@ -497,8 +625,9 @@ export class MCPServerStreamableHttp
       );
     } finally {
       if (previousSessionId !== this.sessionId) {
-        this.toolsLifecycle.invalidate();
-        await this.invalidateToolsCaches();
+        // The transport invalidated old listings when it changed sessions.
+        // Invalidating again here would discard listings for the new session.
+        this.clearLocalToolsCache();
       }
     }
   }
@@ -652,16 +781,20 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   agent?: Agent<any, any>;
   generateMCPToolCacheKey?: MCPToolCacheKeyGenerator;
   tracingParent?: Span<any>;
-}): Promise<MCPTool[]> {
+}) {
+  const policy = getMcpToolApprovalPolicy(agent);
   const cacheKey = (generateMCPToolCacheKey || defaultMCPToolCacheKey)({
     server,
     agent,
     runContext,
   });
   const serverName = server.name;
+  // An approval policy must see this server's tools, even when names match.
+  // The built-in servers can still use their own local list caches.
   const skipSharedCache =
-    TOOLS_CACHE_SESSION_ID in server &&
-    server[TOOLS_CACHE_SESSION_ID] === undefined;
+    !!policy ||
+    (TOOLS_CACHE_SESSION_ID in server &&
+      server[TOOLS_CACHE_SESSION_ID] === undefined);
   const cache = skipSharedCache
     ? undefined
     : discoveryToolsCache(
@@ -673,9 +806,7 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   const cachedMcpTools = cache?.tools;
   const cacheListing = beginServerToolsCacheListing(serverName);
 
-  const listToolsForServer = async (
-    span?: Span<MCPListToolsSpanData>,
-  ): Promise<MCPTool[]> => {
+  const listToolsForServer = async (span?: Span<MCPListToolsSpanData>) => {
     const fetchedMcpTools = snapshotMcpTools(
       cachedMcpTools ?? (await server.listTools()),
     );
@@ -699,6 +830,15 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
                 () =>
                   `MCP Tool (server: ${getMcpServerExternalName(server.name)}, tool: ${tool.name}) is blocked by the callable filter.`,
               );
+              continue;
+            }
+            // Only Streamable HTTP renews sessions during a tool invocation.
+            if (TOOLS_CACHE_SESSION_ID in server) {
+              const [filteredTool] = snapshotMcpTools([tool]);
+              Object.defineProperty(filteredTool, FILTERED_TOOL_DEFINITION, {
+                value: structuredClone(tool),
+              });
+              filteredTools.push(filteredTool);
               continue;
             }
           } else {
@@ -742,7 +882,11 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
     if (server.cacheToolsList && cacheListing.isCurrent()) {
       cache?.store?.(fetchedMcpTools);
     }
-    return snapshotMcpTools(mcpTools);
+    const tools = snapshotMcpTools(mcpTools);
+    const approval = policy
+      ? { policy, hashes: await Promise.all(tools.map(hashMcpToolDefinition)) }
+      : undefined;
+    return { mcpTools: tools, approval };
   };
 
   try {
@@ -762,11 +906,25 @@ async function getMcpToolsFromServer<TContext = UnknownContext>({
   }
 }
 
+// A nested run rebuilds its tools on resume. Keep an equality check in its
+// recipient binding without saving annotations or other server metadata.
+async function hashMcpToolDefinition(tool: MCPTool): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new UserError('Local MCP tool approvals require Web Crypto.');
+  }
+  const bytes = new TextEncoder().encode(stableStringify(tool));
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
 function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
   mcpTools,
   server,
   convertSchemasToStrict,
   toolNameOverrides,
+  approval,
   serverIndex = null,
   errorFunction,
 }: {
@@ -774,6 +932,7 @@ function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
   server: MCPServer;
   convertSchemasToStrict: boolean;
   toolNameOverrides?: Array<string | undefined>;
+  approval?: { policy: MCPToolApprovalPolicy; hashes: string[] };
   serverIndex?: number | null;
   errorFunction?: MCPToolErrorFunction | null;
 }): FunctionTool<TContext, any, unknown>[] {
@@ -785,11 +944,35 @@ function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
       {
         toolNameOverride: toolNameOverrides?.[index],
         errorFunction,
+        ...(approval && {
+          [APPROVAL_TOOL_DEFINITION]: structuredClone(mcpTool),
+        }),
       },
     );
+    const binding = getMcpToolBinding(converted)!;
+    if (approval) {
+      const { policy } = approval;
+      converted.needsApproval = async (context) => {
+        const decision =
+          typeof policy === 'function'
+            ? await policy(context, {
+                server,
+                name: binding.toolName,
+                annotations: converted.mcpAnnotations,
+              })
+            : policy;
+        if (typeof decision !== 'boolean') {
+          throw new UserError(
+            'The MCP tool approval policy must return a boolean.',
+          );
+        }
+        return decision;
+      };
+    }
     return bindMcpTool(converted, {
-      ...getMcpToolBinding(converted)!,
+      ...binding,
       serverIndex,
+      ...(approval && { approvalDefinitionHash: approval.hashes[index] }),
     });
   });
 }
@@ -816,7 +999,7 @@ async function getFunctionToolsFromServer<TContext = UnknownContext>({
   errorFunction?: MCPToolErrorFunction | null;
   tracingParent?: Span<any>;
 }): Promise<FunctionTool<TContext, any, unknown>[]> {
-  const mcpTools = await getMcpToolsFromServer({
+  const discovery = await getMcpToolsFromServer({
     server,
     runContext,
     agent,
@@ -824,7 +1007,7 @@ async function getFunctionToolsFromServer<TContext = UnknownContext>({
     tracingParent,
   });
   return convertMcpToolsToFunctionTools({
-    mcpTools,
+    ...discovery,
     serverIndex,
     server,
     convertSchemasToStrict,
@@ -885,13 +1068,13 @@ export async function getAllMcpTools<TContext = UnknownContext>(
       mcpServers.map(async (server, serverIndex) => ({
         server,
         serverIndex,
-        mcpTools: await getMcpToolsFromServer({
+        ...(await getMcpToolsFromServer({
           server,
           runContext: runContextFromOpts,
           agent: agentFromOpts,
           generateMCPToolCacheKey,
           tracingParent,
-        }),
+        })),
       })),
     );
     const toolNameOverrides = buildPrefixedToolNameOverrides(
@@ -899,9 +1082,15 @@ export async function getAllMcpTools<TContext = UnknownContext>(
       new Set(reservedToolNames ?? []),
     );
 
-    for (const { server, serverIndex, mcpTools } of serverToolBatches) {
+    for (const {
+      server,
+      serverIndex,
+      mcpTools,
+      approval,
+    } of serverToolBatches) {
       const serverTools = convertMcpToolsToFunctionTools<TContext>({
         mcpTools,
+        approval,
         server,
         serverIndex,
         convertSchemasToStrict: convertSchemasToStrictFromOpts,
@@ -1238,7 +1427,13 @@ export function mcpToFunctionTool(
   options: MCPFunctionToolConversionOptions = {},
 ) {
   const rawToolName = mcpTool.name;
+  const approvalDefinition = (options as WithApprovalToolDefinition)[
+    APPROVAL_TOOL_DEFINITION
+  ];
   const listedToolKey = (mcpTool as WithListedToolKey)[LISTED_TOOL_KEY];
+  const filteredDefinition = (mcpTool as WithFilteredToolDefinition)[
+    FILTERED_TOOL_DEFINITION
+  ];
   const toolName = options.toolNameOverride ?? rawToolName;
   const binding = {
     serverName: getMcpServerExternalName(server.name),
@@ -1257,6 +1452,15 @@ export function mcpToFunctionTool(
         get: () => structuredClone(annotations),
       });
     }
+    Object.defineProperty(converted.invoke, MCP_TOOL_SOURCE, {
+      value: {
+        server,
+        definition: structuredClone(mcpTool),
+        get binding() {
+          return getMcpToolBinding(converted)!;
+        },
+      } satisfies McpToolSource,
+    });
     return bindMcpTool(converted, binding);
   }
   const inputGuardrails = server.toolInputGuardrails
@@ -1300,11 +1504,25 @@ export function mcpToFunctionTool(
     const meta = runContext
       ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
+    const expectedDefinition =
+      approvalDefinition ??
+      (details as WithApprovalToolDefinition | undefined)?.[
+        APPROVAL_TOOL_DEFINITION
+      ];
     const callOptions =
-      listedToolKey || details?.signal
+      expectedDefinition ||
+      listedToolKey ||
+      filteredDefinition ||
+      details?.signal
         ? {
             ...(details?.signal && { signal: details.signal }),
+            ...(expectedDefinition && {
+              [APPROVAL_TOOL_DEFINITION]: expectedDefinition,
+            }),
             ...(listedToolKey && { [LISTED_TOOL_KEY]: listedToolKey }),
+            ...(filteredDefinition && {
+              [FILTERED_TOOL_DEFINITION]: filteredDefinition,
+            }),
           }
         : undefined;
     const useFullResult =

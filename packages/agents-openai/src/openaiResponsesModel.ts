@@ -1701,7 +1701,7 @@ export class OpenAIResponsesModel implements Model {
       }
     }
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Response received');
     } else {
       logger.debug(`Response received: ${JSON.stringify(response, null, 2)}`);
@@ -1787,6 +1787,29 @@ export class OpenAIResponsesModel implements Model {
       };
     }
 
+    // Guarded handoffs require the checked input. Server references and
+    // encrypted compaction items carry history the guardrails cannot inspect.
+    if (
+      (
+        request as ModelRequest & {
+          _internal?: { guardedHandoff?: boolean };
+        }
+      )._internal?.guardedHandoff &&
+      (requestData.input !== input ||
+        requestData.conversation != null ||
+        requestData.previous_response_id != null ||
+        input.some(
+          (item) =>
+            item.type === 'compaction' ||
+            item.type === 'item_reference' ||
+            (item.type === undefined && 'id' in item && !('role' in item)),
+        ))
+    ) {
+      throw new UserError(
+        'A guarded handoff requires local input without compaction items, server references, or history overrides.',
+      );
+    }
+
     const outgoingTools = Array.isArray(requestData.tools)
       ? requestData.tools
       : [];
@@ -1867,7 +1890,7 @@ export class OpenAIResponsesModel implements Model {
       transportExtraQuery: transportOverrides.extraQuery,
     };
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Calling LLM');
     } else {
       logger.debug(

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -14,11 +15,12 @@ import {
   refreshLocalizedHeadingIds,
   writeCanonicalHeadingCopy,
 } from './headingAnchors';
-import { translateFile } from './translate';
+import { translateFile, translateSingleSourceFile } from './translate';
 
+const translationAgent = vi.hoisted(() => vi.fn());
 const runTranslation = vi.hoisted(() => vi.fn());
 vi.mock('@openai/agents', () => ({
-  Agent: vi.fn(),
+  Agent: translationAgent,
   Runner: class {
     run = runTranslation;
   },
@@ -855,4 +857,109 @@ canonicalHeadingIds:
       }
     }
   }, 60_000);
+});
+
+test('uses the Korean glossary and prose rules for title and body translation', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-ko-'));
+  const source = path.join(root, 'source.md');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  translationAgent.mockClear();
+  runTranslation.mockReset();
+  try {
+    const body =
+      'The runner uses `Runner` and a command executor named `executor`. ' +
+      'Handle `interruption` on the first interruption and resume after each interruption.';
+    await fs.writeFile(
+      source,
+      `---\ntitle: Hosted tools\ndescription: English\n---\n\n${body}\n`,
+    );
+    runTranslation
+      .mockResolvedValueOnce({ finalOutput: 'Hosted tools' })
+      .mockResolvedValueOnce({ finalOutput: body });
+    await translateFile(source, path.join(root, 'ko.md'), 'ko');
+
+    expect(translationAgent).toHaveBeenCalledTimes(2);
+    for (const [{ instructions }] of translationAgent.mock.calls) {
+      expect(instructions).toContain(
+        'OAI hosted tools -> OpenAI가 호스팅하는 도구',
+      );
+      expect(instructions).toContain('Hosted tool -> 호스티드 도구');
+      expect(instructions).toContain(
+        'Hosted MCP server tools -> 호스티드 MCP 서버 도구',
+      );
+      expect(instructions).toMatch(/^\* interruption -> 인터럽션$/m);
+      expect(instructions).toContain('runner -> 러너');
+      expect(instructions).toContain("except for 'OAI hosted tools'");
+      expect(instructions).toMatch(
+        /인터럽션\(중단 처리\).*only.*first.*prose.*each page/,
+      );
+      expect(instructions).toMatch(/실행기.*command executor/);
+      expect(instructions).toMatch(
+        /Preserve code identifiers.*`Runner`.*`executor`.*`interruption`/,
+      );
+    }
+  } finally {
+    log.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resumes each locale independently and leaves local changes untouched', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'translate-resume-'));
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+  const doc = (body: string) =>
+    `---\ntitle: Test\n---\n\n## Heading\n\n${body}\n`;
+  const source = path.join(root, 'test.md');
+  const target = (lang: string) => path.join(root, lang, 'test.md');
+  const read = (lang: string) => fs.readFile(target(lang), 'utf8');
+  try {
+    git('init', '-q');
+    for (const lang of ['ja', 'ko', 'zh']) {
+      await fs.mkdir(path.join(root, lang));
+    }
+    await fs.writeFile(source, doc('Current source'));
+    await fs.writeFile(target('ja'), doc('Current Japanese'));
+    await fs.writeFile(target('ko'), doc('Current Korean'));
+    git('add', '.');
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '--no-gpg-sign',
+      '-qm',
+      'fixture',
+    );
+    await fs.writeFile(target('ko'), doc('Staged Korean'));
+    git('add', 'ko');
+    // The source has no description, so the translator uses its offline copy path.
+    await translateSingleSourceFile(root, source, {
+      mode: 'only-changes',
+      resume: true,
+    });
+    expect(await read('ja')).toContain('Current Japanese');
+    expect(await read('ja')).toContain('canonicalHeadingIds:');
+    expect(await read('ko')).toBe(doc('Staged Korean'));
+    expect(await read('zh')).toContain('Current source');
+
+    await fs.writeFile(target('zh'), doc('Untracked Chinese'));
+    await translateSingleSourceFile(root, source, {
+      mode: 'full',
+      resume: true,
+    });
+    expect(await read('ja')).toContain('Current Japanese');
+    expect(await read('ko')).toBe(doc('Staged Korean'));
+    expect(await read('zh')).toBe(doc('Untracked Chinese'));
+    expect(log).toHaveBeenCalledWith(
+      `Preserving local changes in ${target('ko')}`,
+    );
+  } finally {
+    log.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

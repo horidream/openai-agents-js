@@ -82,9 +82,11 @@ To create the conversation in advance, call `await startOpenAIConversationsSessi
 ### How the runner uses sessions
 
 - **Before each run** it retrieves the session history, merges it with the new turn's input, and passes the combined list to your agent.
-- **After a non-streaming run** one call to `session.addItems()` persists both the original user input and the model outputs from the latest turn.
+- **After a non-streaming run** the runner uses `session.addItems()` to save the new input and generated items.
 - **For streaming runs** it writes the user input first and appends streamed outputs once the turn completes.
 - **When resuming from `RunResult.state`** (for approvals or other interruptions) keep passing the same `session`. The resumed turn is added to memory without re-preparing the input.
+
+[Handoff filters](/openai-agents-js/guides/handoffs/#input-filters) can affect which tool calls and results a local session saves.
 
 When an output guardrail rejects a terminal function-tool result, the runner does not add the raw rejected result to new session history. The runner persists a replay-safe placeholder for a recognized function call and result pair, and omits an ambiguous current-response suffix rather than storing output whose ownership it cannot prove. This protection does not undo external tool side effects or erase data that an application stored outside the session pipeline.
 
@@ -145,15 +147,19 @@ Implement `RunContextAwareSession<TContext>` and set `acceptsRunContext` to `tru
 
 ### Control how history and new items merge
 
-When you pass an array of `AgentInputItem`s as the run input, provide a `sessionInputCallback` to merge them with stored history deterministically. The runner loads the existing history, calls your callback **before the model invocation**, and hands the returned array to the model as the turn’s complete input. This hook is ideal for trimming old items, deduplicating tool results, or highlighting only the context you want the model to see.
+By default, the runner prepends session history to the new input. To customize the merge, pass `sessionInputCallback`. The callback receives the history and the new input as separate arrays. If you pass a string, the runner converts it to a user message before calling the callback. Any `callModelInputFilter` runs after the merge.
+
+A fixed item count can split a turn. For example, the model could receive a tool result without the call that produced it. When replaying a function call with a reasoning model, keep the associated [reasoning items](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context), call, and result together in their original order.
+
+Use this example when your application saves complete turns and can omit older exchanges. The callback keeps the last four turns only if every turn contains one user message followed by one completed assistant reply, each with a single text part. Otherwise, it keeps the full history it received.
 
 <Code
   lang="typescript"
   code={sessionInputCallback}
-  title="Truncate history with sessionInputCallback"
+  title="Keep the last four text exchanges with sessionInputCallback"
 />
 
-For string inputs the runner merges history automatically, so the callback is optional. The callback only runs when your turn input is already an item array.
+The callback selects context after the runner loads the history. Omitting older messages from the model input does not delete them from the session.
 
 If you are also using `conversationId` or `previousResponseId`, keep at least one new item from the current turn in the callback result. Those server-managed APIs depend on the current-turn delta. If the callback drops every new item, the SDK restores the original new inputs and logs a warning instead of sending an empty delta.
 
@@ -193,10 +199,11 @@ Output guardrails impose a stricter boundary when an approved function-tool resu
 
 | Option | Type | Notes |
 | --- | --- | --- |
-| `client` | `OpenAI` | OpenAI client used for `responses.compact`. |
+| `client` | `OpenAIClient` | Client for `responses.compact`. If omitted, the session uses the client set with `setDefaultOpenAIClient()`, or creates one using environment credentials. `setDefaultOpenAIKey()` does not apply. |
 | `underlyingSession` | `Session` | Backing session store to clear/rewrite with compacted items. Defaults to an in-memory session for demos and must not be `OpenAIConversationsSession`. |
 | `model` | `OpenAI.ResponsesModel` | Model used for compaction requests. Defaults to the SDK's current default OpenAI model. |
 | `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | Controls whether compaction uses server response chaining or local input items. |
+| `maxRollbackItems` | `number` | Maximum number of stored items in a rollback snapshot. Omit for unlimited snapshots. Use a positive integer smaller than `Number.MAX_SAFE_INTEGER`. |
 | `shouldTriggerCompaction` | `(context) => boolean \| Promise<boolean>` | Custom trigger hook based on `responseId`, `compactionMode`, candidate items, and current session items. |
 
 `compactionMode: 'previous_response_id'` is useful when you are already chaining turns with Responses API response IDs. `compactionMode: 'input'` rebuilds compaction requests from the current session items instead, which is helpful when the response chain is unavailable or you want the underlying session contents to be the source of truth.
@@ -208,7 +215,7 @@ Output guardrails impose a stricter boundary when an approved function-tool resu
 | `responseId` | `string` | Latest Responses API response id for `previous_response_id` mode. |
 | `compactionMode` | `'auto' \| 'previous_response_id' \| 'input'` | Optional per-call override of the configured mode. |
 | `store` | `boolean` | Indicates whether the last run stored server state. |
-| `force` | `boolean` | Bypass `shouldTriggerCompaction` and compact immediately. |
+| `force` | `boolean` | Bypass `shouldTriggerCompaction`. History safety checks still apply. |
 
 `OpenAIResponsesCompactionSession` serializes mutations issued through the same wrapper instance. Calls to `runCompaction()`, `addItems()`, `popItem()`, and `clearSession()` run in invocation order, and the queue continues after a rejected operation, so later wrapper mutations do not interleave with replacement or rollback. A successful replacement or rollback keeps the wrapper's cached history aligned with the underlying session. If both replacement and restoration fail, recover the underlying session before continuing. This ordering guarantee does not coordinate a different wrapper instance or direct mutation of `underlyingSession`; coordinate those access paths in your application.
 
@@ -224,4 +231,8 @@ Compaction clears and rewrites the underlying session, so the SDK waits for it b
   title="Disable auto-compaction and compact between turns"
 />
 
-You can call `runCompaction({ force: true })` at any time to shrink history before archiving or handoff. Enable debug logs with `DEBUG=openai-agents:openai:compaction` to trace compaction decisions.
+Use `runCompaction({ force: true })` to request compaction before archiving or handing off a conversation. If the session detects that manual compaction in `input` mode would omit stored items, it throws a `UserError` and leaves history intact. Retry the call. If the error persists, make sure the backing session returns the full history when `getItems()` is called without a limit.
+
+`maxRollbackItems` limits how many items the session can save for recovery if replacing history fails. It does not truncate stored history or model input. The session checks the limit before calling the compaction API and again before replacing history. If a snapshot exceeds the limit, even a forced call throws a `UserError` and leaves stored history intact.
+
+Enable debug logs with `DEBUG=openai-agents:openai:compaction` to trace compaction decisions.

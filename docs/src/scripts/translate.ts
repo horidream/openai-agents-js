@@ -13,8 +13,9 @@
 // ----------------------------------------------------------------------------------
 
 import fs from 'fs/promises';
+import { existsSync } from 'fs';
 import path from 'path';
-import { spawnSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { Agent, Runner, setDefaultOpenAIKey } from '@openai/agents';
 import {
@@ -169,6 +170,8 @@ const doNotTranslate = [
 const engToNonEngMapping: Record<string, Record<string, string>> = {
   ja: {
     agents: 'エージェント',
+    'Session setup': 'セッションのセットアップ',
+    'Session configuration': 'セッション構成',
     'computer use': 'コンピュータ操作',
     'OAI hosted tools': 'OpenAI がホストするツール',
     'well formed data': '適切な形式のデータ',
@@ -235,7 +238,7 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
   ko: {
     agents: '에이전트',
     'computer use': '컴퓨터 사용',
-    'OAI hosted tools': 'OpenAI 호스트하는 도구',
+    'OAI hosted tools': 'OpenAI가 호스팅하는 도구',
     'well formed data': '적절한 형식의 데이터',
     guardrail: '가드레일',
     handoffs: '핸드오프',
@@ -255,10 +258,11 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
     'file search': '파일 검색',
     streaming: '스트리밍',
     'system prompt': '시스템 프롬프트',
-    interruption: '인터럽션(중단 처리)',
+    interruption: '인터럽션',
+    runner: '러너',
     'TypeScript-first': 'TypeScript 우선',
     'Human in the loop': '휴먼인더루프 (HITL)',
-    'Hosted tool': '호스티드 툴',
+    'Hosted tool': '호스티드 도구',
     'Hosted MCP server tools': '호스티드 MCP 서버 도구',
     raw: '원문',
     'Voice Agents': '음성 에이전트',
@@ -292,6 +296,9 @@ const engToNonEngInstructions: Record<string, string[]> = {
   ko: [
     '* 공손하고 중립적인 문체(합니다/입니다체)를 일관되게 사용하세요.',
     '* 개발자를 위한 페이지이므로 보통 개발자 문서 형식으로 번역하세요',
+    "* In prose, translate 'hosted' as '호스티드' (e.g. '호스티드 도구' and '호스티드 MCP 서버'), except for 'OAI hosted tools', which follows the glossary.",
+    "* Use '인터럽션(중단 처리)' only for the first occurrence of 'interruption' in prose on each page. Use '인터럽션' for later occurrences, titles, and headings.",
+    "* In prose, use '러너' for 'runner' and '실행기' for a command executor. Preserve code identifiers such as `Runner`, `executor`, and `interruption` verbatim without adding explanations.",
     "* 'instructions', 'tools'와 같은 API 매개변수 이름과 temperature, top_p, max_tokens, presence_penalty, frequency_penalty 등은 영문 그대로 유지하세요.",
     '* 문장이 아닌 불릿 항목 끝에는 마침표를 찍지 마세요.',
   ],
@@ -809,42 +816,13 @@ export async function translateFile(
   await fs.writeFile(targetPath, translatedText, 'utf8');
 }
 
-function gitLastCommitTimestamp(filePath: string): number {
-  try {
-    const relativePath = path
-      .relative(REPO_ROOT, filePath)
-      .replaceAll('\\', '/');
-    const result = spawnSync(
-      'git',
-      ['-C', REPO_ROOT, 'log', '-1', '--format=%ct', '--', relativePath],
-      { encoding: 'utf8' },
-    );
-    if (result.status !== 0) {
-      return 0;
-    }
-    const output = (result.stdout || '').trim();
-    if (!output) {
-      return 0;
-    }
-    const timestamp = Number(output);
-    return Number.isFinite(timestamp) ? timestamp : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function shouldTranslateBasedOnTranslation(filePath: string): boolean {
-  const relativePath = path.relative(sourceDir, filePath);
-  const jaPath = path.join(sourceDir, 'ja', relativePath);
-  const enTimestamp = gitLastCommitTimestamp(filePath);
-  if (enTimestamp === 0) {
-    return true;
-  }
-  const jaTimestamp = gitLastCommitTimestamp(jaPath);
-  if (jaTimestamp === 0) {
-    return true;
-  }
-  return jaTimestamp < enTimestamp;
+function gitLastCommitTimestamp(directory: string, filePath: string): number {
+  return Number(
+    execFileSync('git', ['log', '-1', '--format=%ct', '--', filePath], {
+      cwd: directory,
+      encoding: 'utf8',
+    }).trim(),
+  );
 }
 
 function normalizeSourceFileArg(fileArg: string): string {
@@ -897,36 +875,53 @@ async function addMarkdownFilesFromDir(
   }
 }
 
-async function translateSingleSourceFile(
+export async function translateSingleSourceFile(
+  directory: string,
   filePath: string,
-  {
-    checkTranslationOutdated = true,
-  }: { checkTranslationOutdated?: boolean } = {},
+  { mode, resume }: { mode: TranslateMode; resume: boolean },
 ): Promise<void> {
-  if (shouldSkipFile(filePath)) return;
-  if (
-    checkTranslationOutdated &&
-    !shouldTranslateBasedOnTranslation(filePath)
-  ) {
-    console.log(`Skipping ${filePath}: The translated one is up-to-date.`);
-    const rel = path.relative(sourceDir, filePath);
-    const localizedPaths = Object.keys(languages).map((langCode) =>
-      path.join(sourceDir, langCode, rel),
-    );
-    for (const changedPath of await refreshLocalizedHeadingIds(
-      filePath,
-      localizedPaths,
-    )) {
-      console.log(`Refreshing heading IDs in ${changedPath}`);
-    }
-    return;
-  }
-  // Always compute rel as the path relative to docs/src/content/docs
-  const rel = path.relative(sourceDir, filePath);
+  const rel = path.relative(directory, filePath);
+  const sourceTimestamp =
+    mode === 'only-changes' ? gitLastCommitTimestamp(directory, filePath) : 0;
+  const refreshPaths: string[] = [];
   for (const langCode of Object.keys(languages)) {
-    // Output should always be docs/src/content/docs/<langCode>/<rel>
-    const targetPath = path.join(sourceDir, langCode, rel);
+    const targetPath = path.join(directory, langCode, rel);
+    if (
+      resume &&
+      execFileSync(
+        'git',
+        [
+          'status',
+          '--porcelain',
+          '--untracked-files=all',
+          '--ignored',
+          '--',
+          targetPath,
+        ],
+        { cwd: directory, encoding: 'utf8' },
+      )
+    ) {
+      console.log(`Preserving local changes in ${targetPath}`);
+      continue;
+    }
+    if (
+      sourceTimestamp &&
+      gitLastCommitTimestamp(directory, targetPath) >= sourceTimestamp &&
+      existsSync(targetPath)
+    ) {
+      console.log(`Skipping translation of ${targetPath}: up-to-date.`);
+      refreshPaths.push(targetPath);
+      continue;
+    }
     await translateFile(filePath, targetPath, langCode);
+  }
+  if (refreshPaths.length) {
+    for (const changed of await refreshLocalizedHeadingIds(
+      filePath,
+      refreshPaths,
+    )) {
+      console.log(`Refreshing heading IDs in ${changed}`);
+    }
   }
 }
 
@@ -941,15 +936,21 @@ function parseModeValue(value: string): TranslateMode {
 
 function parseArgs(argv: string[]): {
   mode: TranslateMode;
+  resume: boolean;
   fileArgs: string[];
   fileListPath: string | null;
 } {
+  let resume = false;
   let mode: TranslateMode = 'only-changes';
   const fileArgs: string[] = [];
   let fileListPath: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--') {
+      continue;
+    }
+    if (arg === '--resume') {
+      resume = true;
       continue;
     }
     if (arg === '--mode') {
@@ -993,12 +994,14 @@ function parseArgs(argv: string[]): {
     }
     fileArgs.push(arg);
   }
-  return { mode, fileArgs, fileListPath };
+  return { mode, resume, fileArgs, fileListPath };
 }
 
 async function main() {
   const concurrency = 6;
-  const { mode, fileArgs, fileListPath } = parseArgs(process.argv.slice(2));
+  const { mode, resume, fileArgs, fileListPath } = parseArgs(
+    process.argv.slice(2),
+  );
   const filePaths: string[] = [];
   const requestedArgs: string[] = [...fileArgs];
 
@@ -1044,14 +1047,14 @@ async function main() {
   }
 
   const uniquePaths = Array.from(new Set(filePaths));
-  const checkTranslationOutdated = mode === 'only-changes';
+
   let idx = 0;
   while (idx < uniquePaths.length) {
     const batch = uniquePaths.slice(idx, idx + concurrency);
     await Promise.all(
-      batch.map((f) =>
-        translateSingleSourceFile(f, { checkTranslationOutdated }),
-      ),
+      batch
+        .filter((f) => !shouldSkipFile(f))
+        .map((f) => translateSingleSourceFile(sourceDir, f, { mode, resume })),
     );
     idx += concurrency;
   }

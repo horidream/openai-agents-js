@@ -7,6 +7,7 @@ import type {
   Transport,
 } from '@modelcontextprotocol/client';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   BaseMCPServerStdio,
@@ -17,11 +18,15 @@ import {
 } from '../../mcpShared';
 import { UserError } from '../../errors';
 import {
+  APPROVAL_TOOL_DEFINITION,
+  type WithApprovalToolDefinition,
   LISTED_TOOL_KEY,
+  FILTERED_TOOL_DEFINITION,
   PREPARE_TOOLS_LIST,
   snapshotMcpTools,
   type PreparedToolsList,
   type WithListedToolKey,
+  type WithFilteredToolDefinition,
   clearServerToolsCache,
   localToolsCache,
   markGeneratedName,
@@ -216,12 +221,21 @@ function getNegotiatedModernCapabilities(client: Client) {
 async function getListedToolForCall(
   tools: readonly MCPTool[],
   toolName: string,
+  options?: MCPCallToolOptions,
 ) {
   const tool = tools.find((tool) => tool.name === toolName) as
     | (MCPTool & {
         execution?: { taskSupport?: 'forbidden' | 'optional' | 'required' };
       })
     | undefined;
+  const expected = (options as WithApprovalToolDefinition | undefined)?.[
+    APPROVAL_TOOL_DEFINITION
+  ];
+  if (expected && !isDeepStrictEqual(expected, tool)) {
+    throw new Error(
+      'The MCP tool definition changed or is no longer available. Rediscover tools before requesting a new call.',
+    );
+  }
   if (tool?.execution?.taskSupport === 'required') {
     const { ProtocolError, ProtocolErrorCode } = await loadMcpClientModule();
     throw new ProtocolError(
@@ -850,7 +864,11 @@ export class NodeMCPServerStdio extends BaseMCPServerStdio {
             timeout: this.timeout,
             signal: requestSignal,
           }),
-          toolDefinition: await getListedToolForCall(this._toolsList, toolName),
+          toolDefinition: await getListedToolForCall(
+            this._toolsList,
+            toolName,
+            options,
+          ),
         }),
     );
     const result = attachParsedCallToolResultMetadata(
@@ -1148,6 +1166,7 @@ export class NodeMCPServerSSE extends BaseMCPServerSSE {
             toolDefinition: await getListedToolForCall(
               this._toolsList,
               toolName,
+              options,
             ),
           }),
         ),
@@ -1297,6 +1316,12 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   } | null = null;
   private isClosed = false;
   private connectionStateVersion = 0;
+  #httpSession?: {
+    client: Client;
+    active: number;
+    expired: boolean;
+    requireListedTool: boolean;
+  };
 
   constructor(params: MCPServerStreamableHttpOptions) {
     super(params);
@@ -1315,6 +1340,98 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     this.timeout = params.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
   }
 
+  private async operationalClient(): Promise<Client> {
+    const client = this.session;
+    if (!client) {
+      throw new Error(
+        'Server not initialized. Make sure you call connect() first.',
+      );
+    }
+    const state = this.#httpSession;
+    if (!state?.expired) return client;
+    if (state.active > 0) {
+      throw new Error(
+        'Cannot renew an expired MCP session while other operations are in flight. Retry after they finish.',
+      );
+    }
+    const stateVersion = this.connectionStateVersion;
+    if (
+      this.reconnectingClientPromise &&
+      this.reconnectingClientTarget?.client === client &&
+      this.reconnectingClientTarget.stateVersion === stateVersion
+    ) {
+      return this.reconnectingClientPromise;
+    }
+
+    const reconnect = runMcpTransportOperation(
+      this.params.url,
+      'streamable HTTP fresh session',
+      async () => {
+        await this.closeStreamableHttpClient(
+          { client, transport: this.transport },
+          {
+            terminateSession: false,
+            closeWarningMessage: 'Failed to close expired MCP client:',
+            terminateWarningMessage: 'Failed to terminate expired MCP session:',
+          },
+        );
+        const recovered = await this.createConnectedStreamableHttpClient();
+        if (this.isClosed || this.connectionStateVersion !== stateVersion) {
+          await this.closeStreamableHttpClient(recovered, {
+            terminateSession: shouldTerminateTransportSession(
+              recovered.transport,
+              this.transport,
+            ),
+            closeWarningMessage: 'Failed to close discarded MCP client:',
+            terminateWarningMessage:
+              'Failed to terminate discarded MCP session:',
+          });
+          throw new Error(
+            'Streamable HTTP MCP server changed during reconnect.',
+          );
+        }
+        await this.publishConnectedStreamableHttpClient({
+          ...recovered,
+          requireListedTool: true,
+        });
+        return recovered.client;
+      },
+    );
+    this.reconnectingClientPromise = reconnect;
+    this.reconnectingClientTarget = { client, stateVersion };
+    try {
+      return await reconnect;
+    } finally {
+      if (this.reconnectingClientPromise === reconnect) {
+        this.reconnectingClientPromise = null;
+        this.reconnectingClientTarget = null;
+      }
+    }
+  }
+
+  private async withHttpOperation<T>(
+    client: Client,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const state = this.#httpSession;
+    if (
+      this.isClosed ||
+      this.session !== client ||
+      state?.client !== client ||
+      state.expired
+    ) {
+      throw new Error(
+        'Streamable HTTP MCP session changed before the operation started.',
+      );
+    }
+    state.active += 1;
+    try {
+      return await operation();
+    } finally {
+      state.active -= 1;
+    }
+  }
+
   private async loadStreamableHttpRuntime(): Promise<{
     clientModule: MCPClientModule;
     transportModule: MCPClientModule;
@@ -1328,10 +1445,34 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     StreamableHTTPClientTransport: MCPClientModule['StreamableHTTPClientTransport'],
     options: { protocolVersion?: string; sessionId?: string } = {},
   ): InstanceType<MCPClientModule['StreamableHTTPClientTransport']> {
+    const send = observeToolListFetch(this.params.fetch);
+    const inspectResponse = async (response: Response, init?: RequestInit) => {
+      const client = this.session;
+      const state = this.#httpSession;
+      if (
+        response.status === 404 &&
+        init?.method === 'POST' &&
+        this.params.sessionId === undefined &&
+        state?.client === client &&
+        this.transport === transport &&
+        !state.expired &&
+        getSessionId(transport) !== undefined &&
+        new Headers(init?.headers).get('mcp-session-id') ===
+          getSessionId(transport)
+      ) {
+        // A 404 can follow effects or indicate a missing route. Never replay
+        // this request. Let concurrent operations finish before fresh work.
+        state.expired = true;
+        await this.invalidateToolsCache();
+      }
+      return response;
+    };
     const transportOptions = {
       authProvider: this.params.authProvider,
       requestInit: this.params.requestInit,
-      fetch: observeToolListFetch(this.params.fetch),
+      fetch: async function (this: unknown, ...args: Parameters<typeof fetch>) {
+        return inspectResponse(await send.apply(this, args), args[1]);
+      },
       reconnectionOptions: this.params.reconnectionOptions,
       sessionId: options.sessionId,
     };
@@ -1416,9 +1557,19 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     client: Client;
     transport: MaybeSessionTransport;
     preserveTools?: boolean;
+    requireListedTool?: boolean;
   }): Promise<void> {
+    const toolsAlreadyInvalidated = this.#httpSession?.expired;
     this.transport = args.transport;
     this.session = args.client;
+    if (this.#httpSession?.client !== args.client) {
+      this.#httpSession = {
+        client: args.client,
+        active: 0,
+        expired: false,
+        requireListedTool: args.requireListedTool ?? false,
+      };
+    }
     this.connectionStateVersion += 1;
     this.#releaseBindings();
     this._toolsCacheGeneration += 1;
@@ -1427,7 +1578,9 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       this._toolsList = [];
     }
 
-    await clearServerToolsCache(this.name);
+    // Expiry cleared the shared cache before callers could begin fresh work.
+    // Clearing it again would invalidate the fresh wrapper's pending listing.
+    if (!toolsAlreadyInvalidated) await clearServerToolsCache(this.name);
   }
 
   private async clearPublishedStreamableHttpClientIfCurrent(args: {
@@ -1583,9 +1736,8 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
       arguments: args ?? {},
       ...(meta != null ? { _meta: meta } : {}),
     };
-    const response = await callWithMCPRequestSignal(
-      options?.signal,
-      async (requestSignal) =>
+    const response = await this.withHttpOperation(client, () =>
+      callWithMCPRequestSignal(options?.signal, async (requestSignal) =>
         client.callTool(params, {
           ...buildRequestOptions(this.clientSessionTimeoutSeconds, {
             timeout: this.timeout,
@@ -1593,13 +1745,18 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
           }),
           toolDefinition: await this.#toolForCall(toolName, options),
         }),
+      ),
     );
     return attachParsedCallToolResultMetadata(response as CallToolResult);
   }
 
   async #toolForCall(toolName: string, options?: MCPCallToolOptions) {
     // A current task-only tool must still reject before sending a normal call.
-    const current = await getListedToolForCall(this._toolsList, toolName);
+    const current = await getListedToolForCall(
+      this._toolsList,
+      toolName,
+      options,
+    );
     const key = (options as WithListedToolKey | undefined)?.[LISTED_TOOL_KEY];
     const bindings = this.#bindings;
     const bound = key && bindings?.tools.get(key);
@@ -1906,7 +2063,10 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   ): Promise<StreamableHttpToolRecoveryStrategy> {
     // Explicit session ids are a released contract, so keep callers pinned to the
     // session they selected instead of silently switching them to a fresh one.
-    if (this.params.sessionId !== undefined) {
+    if (
+      this.params.sessionId !== undefined ||
+      (this.#httpSession?.client === client && this.#httpSession.expired)
+    ) {
       return 'none';
     }
 
@@ -2033,11 +2193,7 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   private async [PREPARE_TOOLS_LIST](
     allowCachedTools: boolean,
   ): Promise<PreparedToolsList> {
-    if (!this.session) {
-      throw new Error(
-        'Server not initialized. Make sure you call connect() first.',
-      );
-    }
+    const session = await this.operationalClient();
     const cache = localToolsCache(this);
     if (
       allowCachedTools &&
@@ -2055,14 +2211,15 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     const requestOptions = buildRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
-    const session = this.session;
     const cacheGeneration = this._toolsCacheGeneration;
-    const response = await listHttpMcpTools(
-      session,
-      requestOptions,
-      this.maxListPages,
-      this.params.url,
-      'streamable HTTP list tools',
+    const response = await this.withHttpOperation(session, () =>
+      listHttpMcpTools(
+        session,
+        requestOptions,
+        this.maxListPages,
+        this.params.url,
+        'streamable HTTP list tools',
+      ),
     );
     this.debugLog(() => `Listed tools: ${JSON.stringify(response)}`);
     const tools = response.tools as MCPTool[];
@@ -2119,11 +2276,28 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     meta?: Record<string, unknown> | null,
     options?: MCPCallToolOptions,
   ): Promise<CallToolResult> {
-    const client = this.session;
-    if (!client) {
-      throw new Error(
-        'Server not initialized. Make sure you call connect() first.',
+    const client = await this.operationalClient();
+    if (this.#httpSession?.requireListedTool) {
+      if (this._cacheDirty) await this.listTools();
+      if (!this._toolsList.some((tool) => tool.name === toolName)) {
+        throw new Error(
+          `Tool "${toolName}" is not available in the recovered MCP session.`,
+        );
+      }
+      const filteredDefinition = (
+        options as WithFilteredToolDefinition | undefined
+      )?.[FILTERED_TOOL_DEFINITION];
+      const currentDefinition = this._toolsList.find(
+        (tool) => tool.name === toolName,
       );
+      if (
+        filteredDefinition &&
+        !isDeepStrictEqual(filteredDefinition, currentDefinition)
+      ) {
+        throw new Error(
+          `Tool "${toolName}" definition changed in the recovered MCP session. Rediscover tools to apply the tool filter again.`,
+        );
+      }
     }
     const callToolStateVersion = this.connectionStateVersion;
     let result: CallToolResult;
@@ -2207,18 +2381,17 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   async listResources(
     params?: MCPListResourcesParams,
   ): Promise<MCPListResourcesResult> {
-    if (!this.session) {
-      throw new Error(
-        'Server not initialized. Make sure you call connect() first.',
-      );
-    }
+    const client = await this.operationalClient();
     const requestOptions = buildRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
     const response = await runMcpTransportOperation(
       this.params.url,
       'streamable HTTP list resources',
-      () => listResourcesPage(this.session!, params, requestOptions),
+      () =>
+        this.withHttpOperation(client, () =>
+          listResourcesPage(client, params, requestOptions),
+        ),
     );
     this.debugLog(() => `Listed resources: ${JSON.stringify(response)}`);
     return response as MCPListResourcesResult;
@@ -2227,18 +2400,17 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   async listResourceTemplates(
     params?: MCPListResourcesParams,
   ): Promise<MCPListResourceTemplatesResult> {
-    if (!this.session) {
-      throw new Error(
-        'Server not initialized. Make sure you call connect() first.',
-      );
-    }
+    const client = await this.operationalClient();
     const requestOptions = buildRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
     const response = await runMcpTransportOperation(
       this.params.url,
       'streamable HTTP list resource templates',
-      () => listResourceTemplatesPage(this.session!, params, requestOptions),
+      () =>
+        this.withHttpOperation(client, () =>
+          listResourceTemplatesPage(client, params, requestOptions),
+        ),
     );
     this.debugLog(
       () => `Listed resource templates: ${JSON.stringify(response)}`,
@@ -2247,18 +2419,17 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
   }
 
   async readResource(uri: string): Promise<MCPReadResourceResult> {
-    if (!this.session) {
-      throw new Error(
-        'Server not initialized. Make sure you call connect() first.',
-      );
-    }
+    const client = await this.operationalClient();
     const requestOptions = buildCacheableRequestOptions(
       this.clientSessionTimeoutSeconds,
     );
     const response = await runMcpTransportOperation(
       this.params.url,
       'streamable HTTP read resource',
-      () => this.session!.readResource({ uri }, requestOptions),
+      () =>
+        this.withHttpOperation(client, () =>
+          client.readResource({ uri }, requestOptions),
+        ),
     );
     this.debugLog(() => `Read resource ${uri}: ${JSON.stringify(response)}`);
     return response as MCPReadResourceResult;
@@ -2287,6 +2458,8 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     const transport = this.transport;
     this.session = null;
     this.transport = null;
+
+    this.#httpSession = undefined;
 
     await this.closeCloseOwnedStreamableHttpState({
       client,

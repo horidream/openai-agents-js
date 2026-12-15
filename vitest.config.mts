@@ -6,12 +6,12 @@ import {
   assertReviewOptionalFilesExist,
   isReviewTestProfile,
   reviewOptionalFilesForRoot,
-} from './helpers/vitest/reviewTestProfile';
-import { recommendedTestWorkers } from './helpers/vitest/testConcurrency';
+} from './helpers/vitest/reviewTestProfile.mts';
+import { recommendedTestWorkers } from './helpers/vitest/testConcurrency.mts';
 import {
   createWorkspacePackageAliases,
   readWorkspacePackages,
-} from './helpers/vitest/workspacePackageAliases';
+} from './helpers/vitest/workspacePackageAliases.mts';
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
 const packagesDir = resolve(rootDir, 'packages');
@@ -110,6 +110,8 @@ function createProjects(reviewTestProfile: boolean) {
           'scripts/workflow-contracts.test.mjs',
           'docs/src/scripts/headingAnchors.test.ts',
           'examples/agent-patterns/human-in-the-loop-server.test.ts',
+          'examples/agent-patterns/workflows.test.ts',
+          'examples/basic/reasoning.test.ts',
           'examples/realtime-twilio-sip/server.test.ts',
           'examples/realtime-twilio/server.test.ts',
           'examples/tools/local-shell.test.ts',

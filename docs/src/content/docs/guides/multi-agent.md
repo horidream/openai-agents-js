@@ -29,11 +29,15 @@ In the Agents SDK, two orchestration patterns come up most often:
 | Pattern | How it works | Best when |
 | --- | --- | --- |
 | Agents as tools | A manager agent keeps control of the conversation and calls specialist agents through `agent.asTool()`. | You want one agent to own the final answer, combine outputs from multiple specialists, or enforce shared guardrails in one place. |
-| Handoffs | A triage agent routes the conversation to a specialist, and that specialist becomes the active agent for the rest of the turn. | You want the specialist to speak directly to the user, keep prompts focused, or use different instructions/models per specialist. |
+| Handoffs | A handoff makes the specialist the active agent until another handoff or the end of the run. | You want the specialist to speak directly to the user, keep prompts focused, or use different instructions/models per specialist. |
 
 Use **agents as tools** when the specialist should help with a subtask but should not take over the user-facing conversation. The manager stays responsible for deciding which tools to call and how to present the final response. See the [tools guide](/openai-agents-js/guides/tools#4-agents-as-tools) for the API details, and the [agents guide](/openai-agents-js/guides/agents#composition-patterns) for a side-by-side example.
 
 Use **handoffs** when routing itself is part of the workflow and you want the selected specialist to own the next part of the conversation. The handoff preserves the conversation context while narrowing the active instructions to the specialist. See the [handoffs guide](/openai-agents-js/guides/handoffs) for the API, and the [quickstart](/openai-agents-js/guides/quickstart#define-your-handoffs) for the smallest end-to-end example.
+
+A handoff does not automatically return control to the previous agent. To allow a return in the same run, add the previous agent to the specialist's `handoffs`. The [customer service example](https://github.com/openai/openai-agents-js/blob/main/examples/customer-service/index.ts) sets `faqAgent.handoffs = [triageAgent]` and tells the FAQ agent to hand back when it cannot answer a question. The model decides whether to request the handoff. If the specialist produces final output first, the run ends.
+
+If the previous agent must always continue, [orchestrate the sequence in code](#orchestrating-via-code). Start a new run with that agent and the specialist's result as soon as the specialist finishes.
 
 You can combine the two patterns. A triage agent might hand off to a specialist, and that specialist can still use other agents as tools for bounded subtasks.
 
@@ -43,7 +47,9 @@ This pattern is great when the task is open-ended and you want to rely on the in
 2. Monitor your app and iterate on it. See where things go wrong, and iterate on your prompts.
 3. Allow the agent to introspect and improve. For example, run it in a loop, and let it critique itself; or, provide error messages and let it improve.
 4. Have specialized agents that excel in one task, rather than having a general purpose agent that is expected to be good at anything.
-5. Invest in [evals](https://platform.openai.com/docs/guides/evals). This lets you train your agents to improve and get better at tasks.
+5. [Evaluate your agent workflow](https://developers.openai.com/api/docs/guides/agent-evals). When you find a failure in a [trace](/openai-agents-js/guides/tracing), add a case with a sanitized input and the expected behavior to your evaluation set. Run the same cases before and after a change. Compare the final answer, which tools the agent selected, the arguments it passed, and which agent received each completed handoff.
+
+To check where a handoff went, look for items of type `handoff_output_item` in `result.newItems` and inspect each item's `targetAgent`. If a handoff input filter removes these items, check the handoff spans in the trace. A handoff call shows only what the model requested. See [evaluation best practices](https://developers.openai.com/api/docs/guides/evaluation-best-practices) for help choosing cases and [Testing](/openai-agents-js/guides/testing#choose-the-correct-boundary) for when to use a real model.
 
 If you want the SDK primitives behind this style of orchestration, start with [tools](/openai-agents-js/guides/tools), [handoffs](/openai-agents-js/guides/handoffs), and [running agents](/openai-agents-js/guides/running-agents).
 
